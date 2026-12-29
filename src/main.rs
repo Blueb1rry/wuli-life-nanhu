@@ -1416,16 +1416,35 @@ impl Game {
         }
         let q = self.p - library::CENTER;
         if q.x.abs() <= library::BASE_X + 0.4 && q.y.abs() <= library::STAIR_END + 0.4 {
-            let in_hall = q.x.abs() < 15.5 && q.y.abs() < library::DOOR + 0.05;
+            let in_hall = library::inside(q);
             let side = if in_hall {
                 (goal.y - library::CENTER.y).signum()
             } else {
                 q.y.signum()
             };
             let point = |x, z| library::CENTER + pt(x, z);
+            let north_lane = library::NORTH_STAIR_X * q.x.signum();
+            let north_stair =
+                q.y <= -library::APRON && (q.x - north_lane).abs() <= library::NORTH_STAIR_HALF;
+            // The low terrace in front of the inscription is separate from
+            // the upper landing. Its two short flights flank a central hedge.
+            let north_terrace =
+                q.y <= -library::APRON && !north_stair && self.h < library::DECK - 0.5;
+            let north_bay = north_terrace
+                && (library::NORTH_WALL_HALF..library::NORTH_STAIR_X).contains(&q.x.abs())
+                && q.y > -library::STAIR_END;
             // The recessed lower doors lead back out to ground level. Their
             // paths must clear the full podium before joining the street grid.
-            let ground_exit = if self.h < 0.35 && q.x.abs() > library::STAIR_X {
+            let ground_exit = if north_terrace {
+                let x = if north_bay {
+                    q.x.signum() * (library::NORTH_STAIR_X - library::NORTH_STAIR_HALF - 1.)
+                } else if q.y > -library::STAIR_END && q.x.abs() < 14. {
+                    q.x.signum() * 14.
+                } else {
+                    q.x
+                };
+                Some(point(x, -library::ARRIVAL))
+            } else if self.h < 0.35 && q.x.abs() > library::STAIR_X {
                 if q.x.abs() > library::BASE_X - 14. && (q.y.abs() - 20.).abs() <= 2.5 {
                     Some(point(q.x.signum() * (library::BASE_X + 1.4), q.y))
                 } else if q.y >= library::APRON {
@@ -1436,30 +1455,77 @@ impl Game {
             } else {
                 None
             };
-            let exit = ground_exit.unwrap_or_else(|| point(0., side * library::ARRIVAL));
+            let exit_x = if side < 0. { north_lane } else { 0. };
+            let exit = ground_exit.unwrap_or_else(|| point(exit_x, side * library::ARRIVAL));
             if self.path.last() != Some(&goal)
                 || self.path.first().is_none_or(|p| p.distance(self.p) > 2.)
                 || !self.path.contains(&exit)
             {
                 self.path = vec![self.p];
-                if ground_exit.is_some()
-                    || (q.x.abs() <= library::STAIR_X && q.y.abs() >= library::APRON)
-                {
+                let south_stair = q.x.abs() <= library::STAIR_X && q.y >= library::APRON;
+                // Leave enough room around the bottom corners before cutting
+                // diagonally back to the centre of the square.
+                let past_stone = q.y >= library::NAME_END + 0.5
+                    || (q.y >= library::NAME_END && q.x.abs() < library::NAME_HALF);
+                if north_bay && q.y > -53.5 {
+                    // Cross behind the planter to the pavement alongside the stair.
+                    self.path.push(point(q.x, -53.5));
+                    self.path.push(pt(exit.x, library::CENTER.y - 53.5));
+                } else if north_terrace && (exit.x - self.p.x).abs() > 0.4 {
+                    self.path.push(pt(exit.x, self.p.y));
+                }
+                if ground_exit.is_some() || north_stair || (south_stair && past_stone) {
                     self.path.extend(route(w, exit, goal, 0.38));
                     return;
                 }
-                if in_hall {
-                    // Walk around the checkout desk before turning into the south door.
+                if in_hall && q.x.abs() > 11. && self.h < library::DECK + 1. {
+                    library::wing_exit(&mut self.path, q, side);
+                } else if in_hall {
+                    // Pass the checkout desk on the way to either door.
                     if side > 0. && q.y < 27.5 {
                         let x = if q.x < 0. { -3.85 } else { 3.85 };
                         self.path.extend([point(x, q.y), point(x, 28.)]);
+                    } else if side < 0. && q.y > 24.5 {
+                        let x = q.x.signum() * 3.85;
+                        self.path.extend([point(x, q.y), point(x, 24.)]);
                     }
-                    self.path.push(point(0., 32. * side));
-                } else if q.x.abs() > library::HALF_WIDTH {
+                    if side * q.y < 32. || q.x.abs() > 2. {
+                        self.path.push(point(0., 32. * side));
+                    }
+                } else if side > 0. && q.x.abs() > library::HALF_WIDTH {
                     self.path.push(point(50. * q.x.signum(), side * 46.));
                 }
-                self.path.push(point(0., side * 47.));
+                if side > 0. {
+                    // Clear the door before turning onto the nearer flight. Stay
+                    // on that side until past the stone inscription on the stairs.
+                    if in_hall || (q.x.abs() < 2.5 && q.y < 37.) {
+                        self.path.push(point(0., 37.));
+                    }
+                    let lane = q.x.signum() * (library::NAME_HALF + 1.55);
+                    if !south_stair && (q.y < library::APRON - 1. || (q.x - lane).abs() > 0.5) {
+                        self.path.push(point(lane, library::APRON - 1.));
+                    }
+                    self.path.push(point(lane, library::NAME_END + 1.));
+                } else {
+                    // Follow the upper landing to a side stair. A diagonal
+                    // descent across the centre would go through the wall.
+                    let z = library::NORTH_LANDING_Z;
+                    if in_hall {
+                        self.path.push(point(0., z));
+                    } else if q.x.abs() > library::HALF_WIDTH && q.y > -library::HALF_DEPTH {
+                        self.path.push(point(50. * q.x.signum(), z));
+                    } else if (q.y - z).abs() > 1.5 && (q.x - north_lane).abs() > 0.5 {
+                        self.path.push(point(q.x, z));
+                    }
+                    if (q.x - north_lane).abs() > 0.5 || q.y > z {
+                        self.path.push(point(north_lane, z));
+                    }
+                }
                 self.path.extend(route(w, exit, goal, 0.38));
+            }
+            // A turn can be closer than the two-metre route refresh interval.
+            while self.path.len() > 2 && self.path[1].distance(self.p) < 0.4 {
+                self.path.remove(1);
             }
             return;
         }
@@ -3689,6 +3755,51 @@ mod tests {
                     assert!(exit.x.abs() > library::BASE_X && exit.y == p.y);
                 }
                 assert_eq!(g.path.last(), Some(&stop(0)));
+            }
+        }
+    }
+    #[test]
+    fn south_library_exit_routes_keep_to_the_nearest_clear_flight() {
+        let s = world();
+        let stone = Block {
+            p: library::CENTER + pt(0., (library::APRON + library::NAME_END) * 0.5),
+            r: pt(
+                library::NAME_HALF,
+                (library::NAME_END - library::APRON) * 0.5,
+            ),
+        };
+        for side in [-1., 1.] {
+            for start in [
+                pt(side, 30.),
+                pt(side * 2., 47.5),
+                pt(side * 6.2, 50.),
+                pt(side * (library::NAME_HALF + 0.32), library::NAME_END + 0.01),
+                pt(side * 2., 55.),
+            ] {
+                let mut g = Game {
+                    p: library::CENTER + start,
+                    h: library::DECK,
+                    goal: 0,
+                    ..Default::default()
+                };
+                g.navigate(&s.walls);
+                assert_eq!(g.path.last(), Some(&stop(0)));
+                let exit = library::CENTER + pt(0., library::ARRIVAL);
+                if start.y >= library::NAME_END + 1. {
+                    assert_eq!(g.path[1], exit);
+                } else {
+                    assert!(g.path.iter().any(|p| {
+                        let q = *p - library::CENTER;
+                        q.x * side > library::NAME_HALF && q.y > library::NAME_END
+                    }));
+                }
+                for pair in g.path.windows(2) {
+                    assert!(
+                        clear_segment(&[stone], pair[0], pair[1], 0.29),
+                        "{start:?} via {:?}",
+                        g.path
+                    );
+                }
             }
         }
     }
