@@ -150,6 +150,12 @@ struct Climb {
     age: f32,
     duration: f32,
     edge: Vec2,
+    plant: Option<Vec2>,
+}
+impl Climb {
+    fn lift_end(self) -> f32 {
+        0.44 + 0.09 * (self.high - self.low)
+    }
 }
 #[derive(Default)]
 pub struct Motion {
@@ -161,6 +167,7 @@ pub struct Motion {
     pub(crate) follow: crate::models::gait::Follow,
     jump_buffer: f32,
     air_grab: f32,
+    approach_speed: f32,
     current: Option<Climb>,
     takeoff: Option<Climb>,
     pub solids: Vec<Solid>,
@@ -177,6 +184,9 @@ fn water(p: Vec2, h: f32) -> f32 {
     if h > 0.01 { 0. } else { lake::depth(p) }
 }
 const R: f32 = 0.29;
+const WALK_STEP: f32 = 0.255;
+const MANTLE_HOLD: f32 = 0.14;
+const JUMP_BUFFER: f32 = 0.155;
 const DODGE_TIME: f32 = 0.36;
 fn fits(boxes: &[Solid], p: Vec2, face: f32, stance: Stance, y: f32) -> bool {
     let len = stance.length();
@@ -219,6 +229,14 @@ fn support(boxes: &[Solid], p: Vec2, max: f32) -> f32 {
 impl Motion {
     pub fn climbing(&self) -> bool {
         self.current.is_some() || self.takeoff.is_some()
+    }
+    pub(crate) fn mantle_phase(&self) -> Option<(f32, f32, Vec3)> {
+        let c = self.current?;
+        Some((
+            (c.age / c.duration).clamp(0., 1.),
+            c.high - c.low,
+            xyz(c.edge, c.high),
+        ))
     }
     pub fn can_ride(&self) -> bool {
         !self.climbing()
@@ -264,7 +282,13 @@ impl Motion {
         1.02 - 0.84 * self.water - self.crouch * 0.45 - self.crawl * 0.747 - self.landing * 0.09
     }
     pub fn head_height(&self) -> f32 {
-        let dry = 1.66 - 0.59 * self.crouch - 1.29 * self.crawl - 0.12 * self.landing;
+        // Feet clear the lip before the hips extend. Let the eye rise over
+        // the whole motion, with the same offset for aiming and rendering.
+        let tuck = self.current.filter(|c| c.plant.is_some()).map_or(0., |c| {
+            let phase = c.age / c.duration;
+            (c.high - c.low).min(1.1) * (ease(phase / c.lift_end()) - ease(phase))
+        });
+        let dry = 1.66 - 0.59 * self.crouch - 1.29 * self.crawl - 0.12 * self.landing - tuck;
         let swim = 0.24 + 0.028 * self.fx.pace * (self.fx.stroke * 2.).sin();
         dry + (swim - dry) * self.water
     }
@@ -321,10 +345,56 @@ impl Motion {
                 age: 0.,
                 duration: 0.4 + rise * 0.34,
                 edge: p + d * edge,
+                plant: None,
             });
             distance = edge;
         }
         best
+    }
+    fn mantle(&self, p: Vec2, face: f32, y: f32) -> Option<Climb> {
+        // Do not search behind the player. Reach high ledges by physically
+        // jumping first, then catch only what is now within arm's reach.
+        let mut c = self.ledge(p, face, y, 1.68)?;
+        let mut plant = p;
+        let mut floor = y;
+        let mut blocked = false;
+        let steps = (c.end.distance(p) / 0.06).ceil() as usize;
+        for i in 0..=steps {
+            let q = p.lerp(c.end, i as f32 / steps as f32);
+            if !fits(&self.solids, q, face, Stance::Stand, c.high) {
+                return None;
+            }
+            if !blocked {
+                // A staircase can have several treads inside the reach
+                // probe. Only a riser that actually blocks walking counts.
+                floor = floor.max(support(&self.solids, q, floor + WALK_STEP));
+                blocked = !fits(&self.solids, q, face, Stance::Stand, floor);
+                if !blocked && floor <= y + 0.004 {
+                    plant = q;
+                }
+            }
+        }
+        if !blocked {
+            return None;
+        }
+        // The broad probe advances in 8 cm increments. Refine its last
+        // interval so a palm placed on the edge touches the visible lip.
+        let ledge = self
+            .solids
+            .iter()
+            .find(|s| s.top == c.high && s.gap(c.edge) < 0.)?;
+        let mut outside = c.edge - dir(face) * 0.08;
+        for _ in 0..6 {
+            let mid = outside.lerp(c.edge, 0.5);
+            if ledge.gap(mid) < 0. {
+                c.edge = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        c.duration = 0.16 + 0.13 * (c.high - y) + 0.047 * plant.distance(p);
+        c.plant = Some(plant);
+        Some(c)
     }
     fn approach(&self, p: Vec2, face: f32, y: f32) -> Option<Climb> {
         // A projecting lip can overhang the takeoff point by a few cm.
@@ -355,6 +425,7 @@ impl Game {
             let delta = (b.p - self.p).abs();
             delta.max_element() <= b.radius.x + b.radius.y + 16. && b.gap(self.p) < 16.
         }));
+        self.raid.defense_contacts(self.p, local);
         if !self.bike && !self.driving {
             let fixtures = local.len();
             #[cfg(local_guest)]
@@ -416,6 +487,39 @@ impl Game {
         c.age += dt;
         let k = (c.age / c.duration).min(1.);
         let d = (c.end - c.start).normalize();
+        if let Some(plant) = c.plant {
+            let split = c.lift_end();
+            let height = c.low + (c.high - c.low) * ease(k / split);
+            // Ease into hand contact, then match the running speed at
+            // release. The bounded Hermite tangent prevents overshoot.
+            let u = ((k - split) / (1. - split)).max(0.);
+            let speed = self.velocity.dot(d).max(0.);
+            let exit = (speed * c.duration * (1. - split) / c.end.distance(plant)).min(2.);
+            let next = c
+                .start
+                .lerp(plant, ease(k / split))
+                .lerp(c.end, ease(u) - exit * u * u * (1. - u));
+            // Contacts can change while the climb is in progress.
+            if !fits(&m.solids, next, self.face, Stance::Stand, height)
+                || support(&m.solids, c.end, c.high) < c.high - 0.004
+            {
+                m.current = None;
+                return false;
+            }
+            self.p = next;
+            self.h = height;
+            self.vy = 0.;
+            m.landing = 0.;
+            m.step_speed = speed;
+            m.grounded = k >= 1.;
+            m.hint = "";
+            if m.grounded {
+                self.p = c.end;
+                self.h = c.high;
+                m.current = None;
+            }
+            return true;
+        }
         let at_wall = c.edge - d * 0.38;
         let height = c.high - c.low;
         let reach = (height - 1.45).max(0.);
@@ -457,6 +561,21 @@ impl Game {
         self.motion.air_grab = 0.;
     }
     pub fn foot_step(&mut self, dt: f32, jump: bool, held: bool) {
+        self.foot_step_with_input(dt, jump, held, self.velocity);
+    }
+    pub(crate) fn foot_step_with_input(&mut self, dt: f32, jump: bool, held: bool, wish: Vec2) {
+        let sortie = self.raid.extracting();
+        // Movement intent survives a collision even when its resolved
+        // velocity is zero. A standing jump or backpedal must not latch.
+        let direction = wish.normalize_or_zero();
+        let forward = sortie && direction.dot(dir(self.yaw)) > 0.35;
+        if sortie && self.motion.climbing() {
+            self.motion.jump_buffer = if jump {
+                JUMP_BUFFER
+            } else {
+                (self.motion.jump_buffer - dt).max(0.)
+            };
+        }
         if let Some(mut c) = self.motion.takeoff {
             self.velocity = Vec2::ZERO;
             self.face = (c.end - c.start).x.atan2(-(c.end - c.start).y);
@@ -500,28 +619,53 @@ impl Game {
             return;
         }
         m.jump_buffer = if jump {
-            0.155
+            JUMP_BUFFER
         } else {
             (m.jump_buffer - dt).max(0.)
         };
-        m.air_grab = if jump || held {
-            0.86
+        if sortie {
+            // Tap jumps immediately. Only uninterrupted hold time arms a
+            // catch; releasing before the threshold cancels it even in air.
+            m.air_grab = if held {
+                (m.air_grab + dt).min(MANTLE_HOLD)
+            } else {
+                0.
+            };
+            // A wall can stop the body while the key is being held. Carry
+            // the short run-up through contact, not a stale sprint speed.
+            m.approach_speed = if held && forward {
+                (m.approach_speed - 3. * dt)
+                    .max(self.velocity.dot(direction))
+                    .max(0.)
+            } else {
+                0.
+            };
         } else {
-            (m.air_grab - dt).max(0.)
-        };
+            m.air_grab = if jump || held {
+                0.86
+            } else {
+                (m.air_grab - dt).max(0.)
+            };
+        }
         if m.stance == Stance::Stand && m.water < 0.3 {
             let face = if self.velocity.length() > 0.65 {
                 self.velocity.x.atan2(-self.velocity.y)
             } else {
                 self.yaw
             };
-            let ledge = if m.grounded {
+            let ledge = if sortie {
+                if forward && m.air_grab >= MANTLE_HOLD && self.vy > -4.5 {
+                    m.mantle(self.p, wish.x.atan2(-wish.y), self.h)
+                } else {
+                    None
+                }
+            } else if m.grounded {
                 m.approach(self.p, face, self.h)
             } else {
                 m.ledge(self.p, face, self.h, 1.74)
             };
             if let Some(c) = ledge {
-                let high = c.high - self.h > 1.62;
+                let high = !sortie && c.high - self.h > 1.62;
                 m.hint = if high {
                     "空格   跳起抓沿"
                 } else {
@@ -536,9 +680,14 @@ impl Game {
                     m.hint = "";
                     return;
                 }
-                if (m.grounded && !high && m.jump_buffer > 0.)
+                if sortie
+                    || (m.grounded && !high && m.jump_buffer > 0.)
                     || (!m.grounded && m.air_grab > 0. && self.vy > -4.5)
                 {
+                    if sortie {
+                        self.velocity = direction * m.approach_speed;
+                        m.approach_speed = 0.;
+                    }
                     m.current = Some(c);
                     m.jump_buffer = 0.;
                     m.air_grab = 0.;
@@ -575,7 +724,7 @@ impl Game {
                 }
                 let next = self.p + d;
                 let ledge = if m.grounded && m.stance != Stance::Crawl {
-                    0.255
+                    WALK_STEP
                 } else {
                     0.
                 };
@@ -1676,6 +1825,192 @@ mod tests {
             assert!(g.p.is_finite() && g.h.is_finite());
         }
     }
+    fn sortie_runner() -> Game {
+        let mut g = Game::default();
+        g.start_extraction();
+        g.p = Vec2::ZERO;
+        g.h = 0.;
+        g.yaw = 0.;
+        g.face = 0.;
+        g.motion.grounded = true;
+        g
+    }
+
+    #[test]
+    fn sortie_mantle_hold_keeps_momentum_and_a_clear_body() {
+        for hz in [30, 60, 144] {
+            let dt = 1. / hz as f32;
+            for (gap, height) in [(0.293, 1.05), (0.78, 1.42), (1.45, 1.98)] {
+                let mut g = sortie_runner();
+                let wall = Solid::new(pt(0., -gap - 1.), 0., pt(4., 2.), 0., height);
+                g.motion.solids.push(wall);
+                let wish = Vec2::NEG_Y;
+                g.velocity = wish * 5.2;
+                let mut frames = 0;
+                let mut last = 0.;
+                for frame in 0..hz {
+                    let (p, eye) = (g.p, g.h + g.motion.head_height());
+                    g.velocity = chase::fps_velocity(g.velocity, wish, 5.2, g.motion.grounded, dt);
+                    g.foot_step_with_input(dt, frame == 0, frames == 0, wish);
+                    assert!(g.p.y <= p.y && g.h + g.motion.head_height() >= eye - 0.0001);
+                    assert!(fits(&g.motion.solids, g.p, g.face, Stance::Stand, g.h));
+                    if let Some((phase, rise, edge)) = g.motion.mantle_phase() {
+                        if frames == 0 {
+                            assert!(((frame + 1) as f32 * dt - MANTLE_HOLD).abs() < dt);
+                        }
+                        assert!(phase > last && phase < 1. && rise > 0.);
+                        assert!(edge.distance(vec3(0., height, -gap)) < 0.002);
+                        last = phase;
+                        frames += 1;
+                    } else if frames > 0 {
+                        break;
+                    }
+                }
+                assert!(
+                    frames > 0 && frames as f32 * dt <= 0.42,
+                    "{hz} Hz, {height} m"
+                );
+                assert!(g.motion.grounded && !g.motion.climbing() && g.p.y < -gap);
+                assert_eq!(g.h, height);
+                assert!(g.velocity.dot(wish) > 5.);
+            }
+        }
+    }
+
+    #[test]
+    fn sortie_mantle_taps_and_early_release_keep_a_normal_jump() {
+        let wish = Vec2::NEG_Y;
+        for hz in [30, 60, 144] {
+            let dt = 1. / hz as f32;
+            for threshold in [dt, 0.125] {
+                let mut g = sortie_runner();
+                g.motion
+                    .solids
+                    .push(Solid::new(pt(0., -1.4), 0., pt(4., 2.), 0., 1.45));
+                for i in 0..hz {
+                    g.velocity = chase::fps_velocity(g.velocity, wish, 5.2, g.motion.grounded, dt);
+                    g.foot_step_with_input(dt, i == 0, (i + 1) as f32 * dt <= threshold, wish);
+                    assert!(i > 0 || g.vy > 0.);
+                    assert!(!g.motion.climbing() && g.p.y > -0.12);
+                }
+                assert!(g.motion.grounded && g.h == 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn sortie_mantle_respects_input_clearance_and_landing_buffer() {
+        let wall = Solid::new(pt(0., -1.4), 0., pt(4., 2.), 0., 0.94);
+        let dt = 1. / 60.;
+        for wish in [Vec2::ZERO, Vec2::Y, Vec2::X] {
+            let mut g = sortie_runner();
+            g.motion.solids.push(wall);
+            for i in 0..15 {
+                g.foot_step_with_input(dt, i == 0, true, wish);
+                assert!(g.vy > 0. && !g.motion.climbing());
+            }
+        }
+        let mut g = sortie_runner();
+        g.motion
+            .solids
+            .extend([wall, Solid::new(Vec2::ZERO, 0., pt(4., 0.5), 2.02, 2.15)]);
+        for i in 0..60 {
+            g.velocity = Vec2::NEG_Y * 5.2;
+            g.foot_step(dt, i == 0, true);
+            assert!(!g.motion.climbing() && g.p.y > -0.12);
+        }
+        // Press just before a landing, then release. No movement is
+        // needed for the jump to fire, and a held key never repeats it.
+        let mut g = sortie_runner();
+        g.h = 0.14;
+        g.vy = -2.6;
+        let mut launches = 0;
+        for i in 0..100 {
+            let old = g.vy;
+            g.foot_step(dt, i == 0, i > 8);
+            if old <= 0. && g.vy > 0. {
+                launches += 1;
+            }
+        }
+        assert_eq!(launches, 1);
+        assert!(g.motion.grounded);
+
+        // Input is also buffered during the last part of the mantle.
+        let mut g = sortie_runner();
+        g.motion.solids.push(Solid { top: 1.45, ..wall });
+        let mut queued = false;
+        for i in 0..60 {
+            let tap = !queued && g.motion.mantle_phase().is_some_and(|(k, _, _)| k > 0.74);
+            queued |= tap;
+            g.foot_step_with_input(dt, i == 0 || tap, i < 10, Vec2::NEG_Y);
+            if queued && g.vy > 0. {
+                break;
+            }
+        }
+        assert!(queued && g.h > 1.45 && g.vy > 0.);
+    }
+
+    #[test]
+    fn sortie_mantle_never_combines_walkable_risers() {
+        // Both steps fit under the old 1 m ledge probe. Together they
+        // qualify as a wall, yet neither one requires a mantle.
+        let mut g = sortie_runner();
+        g.motion.solids.extend([
+            Solid::new(pt(0., -0.53), 0., pt(4., 0.36), 0., 0.16),
+            Solid::new(pt(0., -1.71), 0., pt(4., 2.), 0., 0.32),
+        ]);
+        assert!(g.motion.ledge(g.p, 0., 0., 1.68).is_some());
+        assert!(g.motion.mantle(g.p, 0., 0.).is_none());
+        // Start moving with the hold already armed and both step faces
+        // still ahead. Waiting to arm during the walk misses this seam.
+        for _ in 0..12 {
+            g.foot_step_with_input(1. / 60., false, true, Vec2::ZERO);
+        }
+        g.velocity = Vec2::NEG_Y * 5.2;
+        for _ in 0..12 {
+            g.foot_step(1. / 60., false, true);
+            assert!(!g.motion.climbing());
+        }
+
+        let scene = world();
+        for (x, start, end, floor) in [
+            (library::NORTH_STAIR_X, -65., -46., 0.),
+            (6.2, 65., 46., 0.),
+            (8.52, -11.15, 2.84, library::DECK),
+        ] {
+            for (hz, tap, hold) in [(30, false, false), (60, true, false), (144, true, true)] {
+                let mut g = sortie_runner();
+                g.p = library::CENTER + pt(x, start);
+                g.h = floor;
+                let wish = Vec2::Y * (end - start).signum();
+                g.yaw = if wish.y > 0. { PI } else { 0. };
+                g.face = g.yaw;
+                let dt = 1. / hz as f32;
+                let mut pressed = false;
+                for i in 0..3 * hz {
+                    let z = g.p.y - library::CENTER.y;
+                    if (end - z) * wish.y <= 0. {
+                        break;
+                    }
+                    if i % 16 == 0 {
+                        g.nearby_solids(&scene);
+                    }
+                    let jump = tap && !pressed && g.h > floor + 0.25;
+                    pressed |= jump;
+                    g.velocity = chase::fps_velocity(g.velocity, wish, 9.54, g.motion.grounded, dt);
+                    g.foot_step_with_input(dt, jump, hold && pressed, wish);
+                    assert!(!g.motion.climbing(), "x={x}, z={z}, {hz} Hz");
+                }
+                assert_eq!(pressed, tap);
+                assert!(
+                    (g.p.y - library::CENTER.y - end).abs() < 0.35,
+                    "stuck at {:?} on x={x}, {hz} Hz",
+                    g.p
+                );
+            }
+        }
+    }
+
     #[test]
     fn running_jump_catches_a_ledge_but_a_low_beam_blocks_it() {
         let wall = Solid::new(pt(0., -3.7), 0., pt(5., 3.), 0., 2.45);
@@ -2153,22 +2488,166 @@ mod tests {
         }
     }
     #[test]
+    fn library_both_wings_walk_the_full_floor_and_keep_the_facade_solid() {
+        let scene = world();
+        for sign in [-1., 1.] {
+            let mut g = Game {
+                p: library::CENTER + pt(0., -30.6),
+                h: library::DECK,
+                ..Default::default()
+            };
+            for (x, z) in [
+                (35.7, -30.6),
+                (35.7, 30.6),
+                (27.1, 30.6),
+                (27.1, 8.5),
+                (18.65, 8.5),
+                (18.65, -30.6),
+                (-35.7, -30.6),
+            ] {
+                let target = library::CENTER + pt(sign * x, z);
+                let delta = target - g.p;
+                g.face = delta.x.atan2(-delta.y);
+                let frames = (delta.length() * 60. / 7.7).round() as usize;
+                for i in (0..frames).step_by(24) {
+                    g.nearby_solids(&scene);
+                    advance(&mut g, 24.min(frames - i), 7.7, false);
+                }
+                assert!(
+                    g.p.distance(target) < 0.22 && (g.h - library::DECK).abs() < 0.03,
+                    "expected {target:?}, got {:?} at {}",
+                    g.p,
+                    g.h
+                );
+            }
+            g.nearby_solids(&scene);
+            advance(&mut g, 60, 7.7, false);
+            let x = (g.p - library::CENTER).x.abs();
+            assert!((36.25..library::WING_EDGE).contains(&x), "outside {x}");
+        }
+    }
+
+    #[test]
+    #[ignore = "library route geometry follow-up"]
+    fn library_wing_guidance_reaches_the_portal_from_reading_aisles() {
+        let scene = world();
+        for (x, z, goal) in [
+            (35.7, 17.8, 2),
+            (-27.1, -24., 0),
+            (24.3, -13., 0),
+            (-31.7, 8.5, 2),
+        ] {
+            let mut g = Game {
+                p: library::CENTER + pt(x, z),
+                h: library::DECK,
+                goal,
+                ..Default::default()
+            };
+            g.library.open = true;
+            g.library.step(1.);
+            let side = if goal == 0 { 1. } else { -1. };
+            for _ in 0..1800 {
+                if (g.p - library::CENTER).y * side > 35.4 {
+                    break;
+                }
+                g.navigate(&scene.walls);
+                let delta = g.path[1] - g.p;
+                g.face = delta.x.atan2(-delta.y);
+                g.nearby_solids(&scene);
+                advance(&mut g, 1, 4.2, false);
+            }
+            assert!(
+                (g.p - library::CENTER).y * side > 35.4,
+                "from {x} {z}, stalled at {:?} via {:?}",
+                g.p,
+                g.path
+            );
+        }
+    }
+    #[test]
+    fn library_gallery_has_two_walkable_stairs_and_a_continuous_balcony() {
+        let scene = world();
+        for sign in [-1., 1.] {
+            for pace in [4.2, 7.7] {
+                let mut g = Game {
+                    p: library::CENTER + pt(sign * 8.52, -11.15),
+                    h: library::DECK,
+                    ..Default::default()
+                };
+                let mut walk = |x: f32, z: f32, dh: f32| {
+                    let target = library::CENTER + pt(sign * x, z);
+                    let delta = target - g.p;
+                    g.face = delta.x.atan2(-delta.y);
+                    let frames = (delta.length() * 60. / pace).round() as usize;
+                    for i in (0..frames).step_by(24) {
+                        g.nearby_solids(&scene);
+                        advance(&mut g, 24.min(frames - i), pace, false);
+                    }
+                    assert!(
+                        g.p.distance(target) < 0.23 && (g.h - library::DECK - dh).abs() < 0.22,
+                        "expected {target:?} at +{dh}, got {:?} at {} ({pace} m/s)",
+                        g.p,
+                        g.h
+                    );
+                };
+                walk(8.52, 2.84, 5.10);
+                walk(13.95, 2.84, 5.10);
+                walk(13.95, -18.90, 5.10);
+                walk(-13.95, -18.90, 5.10);
+                walk(-13.95, 2.84, 5.10);
+                walk(-8.52, 2.84, 5.10);
+                walk(-8.52, -11.15, 0.);
+            }
+        }
+    }
+    #[test]
     fn stairways_reach_the_raised_doors_from_both_squares() {
         let s = world();
-        for side in [-1., 1.] {
+        for (side, x) in [
+            (-1., -library::NORTH_STAIR_X),
+            (-1., library::NORTH_STAIR_X),
+            (1., -6.2),
+            (1., 6.2),
+        ] {
             for pace in [4.2, 7.7] {
                 let mut g = Game {
                     p: library::CENTER + pt(0., side * library::ARRIVAL),
-                    face: if side > 0. { 0. } else { PI },
                     ..Default::default()
                 };
-                let walk = |g: &mut Game| {
-                    for _ in 0..11 {
+                let walk = |g: &mut Game, frames: usize| {
+                    for i in (0..frames).step_by(40) {
                         g.nearby_solids(&s);
-                        advance(g, 40, pace, false);
+                        advance(g, (frames - i).min(40), pace, false);
                     }
                 };
-                walk(&mut g);
+                let walk_to = |g: &mut Game, target: Vec2| {
+                    let delta = library::CENTER + target - g.p;
+                    g.face = delta.x.atan2(-delta.y);
+                    walk(g, (delta.length() * 60. / pace).round() as usize);
+                    assert!(
+                        g.p.distance(library::CENTER + target) < 0.2,
+                        "{target:?} at {:?}",
+                        g.p
+                    );
+                };
+                let (lower, upper, doorway) = if side > 0. {
+                    (
+                        pt(x, library::NAME_END + 1.),
+                        pt(x, library::APRON - 1.),
+                        pt(0., 37.),
+                    )
+                } else {
+                    (
+                        pt(x, -library::ARRIVAL),
+                        pt(x, library::NORTH_LANDING_Z),
+                        pt(0., library::NORTH_LANDING_Z),
+                    )
+                };
+                walk_to(&mut g, lower);
+                walk_to(&mut g, upper);
+                walk_to(&mut g, doorway);
+                g.face = if side > 0. { 0. } else { PI };
+                walk(&mut g, 440);
                 assert!(
                     (g.h - library::DECK).abs() < 0.01 && g.library_hint().is_some(),
                     "{:?} {}",
@@ -2176,11 +2655,106 @@ mod tests {
                     g.h
                 );
                 assert!(g.library_action());
-                g.face += PI;
-                walk(&mut g);
+                walk_to(&mut g, doorway);
+                walk_to(&mut g, upper);
+                walk_to(&mut g, lower);
+                walk_to(&mut g, pt(0., side * library::ARRIVAL));
                 assert_eq!(g.h, 0.);
                 assert!((g.p - library::CENTER).y * side > library::STAIR_END);
             }
+        }
+    }
+    #[test]
+    #[ignore = "library route geometry follow-up"]
+    fn south_library_exit_guidance_leads_from_the_hall_to_the_square() {
+        let scene = world();
+        follow_library_exit(&scene, pt(0., 23.), library::DECK, 0, 1000);
+    }
+    #[test]
+    #[ignore = "library route geometry follow-up"]
+    fn north_library_exit_guidance_uses_the_stairs_from_both_levels() {
+        let scene = world();
+        follow_library_exit(&scene, pt(0., 29.), library::DECK, 2, 4000);
+        for side in [-1., 1.] {
+            follow_library_exit(&scene, pt(side * 8., -49.), library::DECK, 2, 2800);
+            follow_library_exit(&scene, pt(side * 42., -55.9), 2.7, 2, 1800);
+            follow_library_exit(&scene, pt(side * 2., -56.), 0.9, 2, 1800);
+            follow_library_exit(&scene, pt(side * 30., -49.), 0., 2, 2000);
+        }
+    }
+    fn follow_library_exit(scene: &Scene, start: Vec2, h: f32, goal: usize, frames: usize) {
+        let mut g = Game {
+            p: library::CENTER + start,
+            h,
+            goal,
+            ..Default::default()
+        };
+        g.library.open = true;
+        g.library.step(1.);
+        for _ in 0..frames {
+            g.navigate(&scene.walls);
+            let delta = g.path[1] - g.p;
+            g.face = delta.x.atan2(-delta.y);
+            g.nearby_solids(scene);
+            advance(&mut g, 1, 4.2, false);
+            let q = g.p - library::CENTER;
+            if goal == 2 && h >= library::DECK * 0.5 && (-library::STAIR_END..-53.).contains(&q.y) {
+                assert!((q.x.abs() - library::NORTH_STAIR_X).abs() < library::NORTH_STAIR_HALF);
+                if start.x != 0. {
+                    assert_eq!(q.x.signum(), start.x.signum());
+                }
+            }
+            if g.p.distance(stop(goal)) < 0.5 {
+                assert_eq!(g.h, 0.);
+                return;
+            }
+        }
+        panic!("from {start:?}, stalled at {:?} via {:?}", g.p, g.path);
+    }
+    #[test]
+    fn north_library_short_steps_reach_the_inscription_but_not_the_hall() {
+        let scene = world();
+        for x in [-14., 0., 14.] {
+            for pace in [4.2, 7.7] {
+                let mut g = Game {
+                    p: library::CENTER + pt(x, -library::ARRIVAL),
+                    face: PI,
+                    ..Default::default()
+                };
+                for _ in 0..11 {
+                    g.nearby_solids(&scene);
+                    advance(&mut g, 40, pace, false);
+                }
+                let q = g.p - library::CENTER;
+                if x == 0. {
+                    assert!((q.y + library::STAIR_END).abs() < 0.5, "{q:?}");
+                    assert_eq!(g.h, 0.);
+                } else {
+                    assert!((-54. ..-52.).contains(&q.y), "{q:?}");
+                    assert!((g.h - 0.9).abs() < 0.01);
+                }
+            }
+        }
+    }
+    #[test]
+    fn south_library_inscription_blocks_the_central_approach() {
+        let s = world();
+        for pace in [4.2, 7.7] {
+            let mut g = Game {
+                p: library::CENTER + pt(0., library::ARRIVAL),
+                face: 0.,
+                ..Default::default()
+            };
+            for _ in 0..11 {
+                g.nearby_solids(&s);
+                advance(&mut g, 40, pace, false);
+            }
+            let q = g.p - library::CENTER;
+            assert!(
+                q.x.abs() < 0.1 && (library::NAME_END..library::NAME_END + 0.5).contains(&q.y),
+                "{q:?}"
+            );
+            assert!(g.h > 0. && g.h < library::DECK);
         }
     }
     #[test]

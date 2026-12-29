@@ -44,7 +44,12 @@ fn draw_emblem(emblems: Option<&Texture2D>, idx: usize, x: f32, y: f32, size: f3
     );
 }
 
-fn project_screen(cam: &Camera3D, world: Vec3, w: f32, h: f32) -> Option<(f32, f32, f32)> {
+pub(super) fn project_screen(
+    cam: &Camera3D,
+    world: Vec3,
+    w: f32,
+    h: f32,
+) -> Option<(f32, f32, f32)> {
     let fwd = (cam.target - cam.position).try_normalize()?;
     let right = fwd.cross(cam.up).try_normalize()?;
     let up = right.cross(fwd).normalize_or_zero();
@@ -201,6 +206,129 @@ fn draw_heat_bracket(
 }
 
 impl Raid {
+    fn draw_report(&self, font: &Font) {
+        let touch = controls::touch_screen();
+        let win = self.outcome == Result::Won;
+        let (title, accent) = if win {
+            ("防卫胜利", overlay::SUN)
+        } else if self.life <= 0. {
+            ("生命耗尽", overlay::CORAL)
+        } else {
+            ("南湖校区沦陷", overlay::CORAL)
+        };
+        let report = overlay::report::Report::new(
+            font,
+            660.,
+            if touch { 316. } else { 360. },
+            touch,
+            accent,
+        );
+        let (ui, x, y) = (&report.ui, report.x, report.y);
+        let mode = if win {
+            "奶蛙入侵  /  守住南湖"
+        } else {
+            "奶蛙入侵  /  防卫失败"
+        };
+        report.heading(
+            mode,
+            title,
+            &format!("{}    ·    {}", self.major().name, self.group().weapon),
+        );
+
+        let (grade, score, integrity) = self.victory_grade();
+        let (label, value) = if win {
+            ("本局评分", format!("{grade}  {score} 分"))
+        } else {
+            (
+                "奶蛙剩余血量",
+                format!("{:.0}%", self.boss_hp_ratio() * 100.),
+            )
+        };
+        let seconds = self.fight_duration_ms().saturating_add(500) / 1000;
+        ui.tile(
+            x - 306.,
+            y + 129.,
+            612.,
+            72.,
+            9.,
+            overlay::tint(accent, 0.08),
+        );
+        for (offset, name, value, color) in [
+            (
+                -204.,
+                "战斗时长",
+                format!("{:02}:{:02}", seconds / 60, seconds % 60),
+                overlay::PAPER,
+            ),
+            (0., label, value, accent),
+            (204., "全校完整度", format!("{integrity}%"), MINT),
+        ] {
+            ui.center(name, x + offset, y + 153., 16., overlay::MUTED, 188.);
+            ui.center(&value, x + offset, y + 187., 27., color, 188.);
+        }
+        for dx in [-102., 102.] {
+            ui.tile(
+                x + dx,
+                y + 144.,
+                1.5,
+                42.,
+                0.,
+                overlay::tint(overlay::PAPER, 0.2),
+            );
+        }
+        let (intact, total) = self.intact_buildings_count();
+        let collapsed = self.collapsed_buildings_count();
+        let (frogs, students) = (self.mini_frogs_defeated(), self.students_rescued());
+        ui.center(
+            &format!("完好 {intact}/{total}    ·    坍塌 {collapsed} 处    ·    击败小奶蛙 {frogs} 只    ·    解救同学 {students} 人"),
+            x, y + 230., 17., overlay::PAPER, 610.,
+        );
+        ui.center(
+            &format!(
+                "破招 {} 次    ·    弱点暴击 {} 次    ·    拾取结晶 {} 枚    ·    最终战斗评级 {}",
+                self.breaks,
+                self.crits,
+                self.crystals_collected,
+                self.style_rank().0
+            ),
+            x,
+            y + 257.,
+            17.,
+            overlay::PAPER,
+            610.,
+        );
+        ui.tile(
+            x - 294.,
+            y + 274.,
+            588.,
+            1.,
+            0.,
+            overlay::tint(overlay::PAPER, 0.18),
+        );
+        if !touch {
+            let retry = if self.restart_ready() {
+                "Enter / R  再战"
+            } else {
+                "准备中…"
+            };
+            for (dx, action, color) in [
+                (-194., retry, overlay::SUN),
+                (0., "M / Tab  切换专业", overlay::PAPER),
+                (194., "Esc  暂停菜单", overlay::PAPER),
+            ] {
+                ui.center(action, x + dx, y + 307., 18., color, 186.);
+            }
+        }
+        ui.center(
+            "大小奶蛙模型来源  ·  Naiwa Hub  /  naiwahub.com/zh/assets/3d-models",
+            x,
+            y + if touch { 299. } else { 340. },
+            14.,
+            overlay::MUTED,
+            602.,
+        );
+    }
+
     #[allow(dead_code)]
     pub(crate) fn hud(&self, font: &Font, first_person: bool, icons: &Texture2D) {
         self.hud_with_traits(font, first_person, icons, None, None, None, None);
@@ -219,20 +347,11 @@ impl Raid {
         self.hud_with_traits(font, first_person, icons, ir_overlay, emblems, None, cam);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hud_with_traits(
-        &self,
-        font: &Font,
-        first_person: bool,
-        icons: &Texture2D,
-        ir_overlay: Option<&Texture2D>,
-        emblems: Option<&Texture2D>,
-        terrain_icons: Option<&Texture2D>,
-        cam: Option<&Camera3D>,
-    ) {
+    pub(super) fn reticle(&self, font: &Font, first_person: bool) {
+        let group = self.group();
+        let ir_a = self.ir_blend().clamp(0., 1.);
         let (w, h) = (screen_width(), screen_height());
         let k = (w / 1160.).min(h / 710.).clamp(0.35, 1.45);
-        let mid = w * 0.5;
         let text = |msg: &str, x: f32, y: f32, size: f32, n: u32| {
             label(
                 font,
@@ -244,6 +363,221 @@ impl Raid {
                 true,
             );
         };
+        // Dynamic weapon-specific crosshair, hitmarkers & 4.5x Sniper Optical Scope.
+        let show_reticle = (first_person || self.ads > 0.12 || self.equipped_firearm.is_some())
+            && !self.finished()
+            && self.time >= INTRO
+            && !self.player_in_vehicle;
+        if show_reticle {
+            let (cx, cy) = (w * 0.5, h * 0.5);
+            let ads_k = ease(self.ads);
+            let outline = Color::new(0.03, 0.06, 0.10, 0.78);
+            let r_hex = if self.hit_flash > 0.03 {
+                0xfff6cf
+            } else if let Some(fk) = self.equipped_firearm {
+                fk.color()
+            } else {
+                group.tint
+            };
+            let draw_bar = |x: f32, y: f32, bw: f32, bh: f32, col: Color| {
+                panel(
+                    x - 1.,
+                    y - 1.,
+                    bw + 2.,
+                    bh + 2.,
+                    Color::new(outline.r, outline.g, outline.b, outline.a * col.a),
+                );
+                panel(x, y, bw, bh, col);
+            };
+
+            if self.is_scoped_view(first_person) && ir_a <= 0.05 {
+                let sa = ((self.ads - 0.72) / 0.28).clamp(0.0, 1.0);
+                let dark = Color::new(0.012, 0.020, 0.032, 0.99 * sa);
+                let cy_sc = h * 0.50;
+                let r_lens = h * 0.315;
+                // Seamless batched opaque circular 4.5x optical aperture mask (1 draw_mesh call).
+                draw_aperture_mask(cx, cy_sc, r_lens, w.max(h) * 1.15, dark, 72);
+                draw_circle_lines(
+                    cx,
+                    cy_sc,
+                    r_lens,
+                    3.5 * k,
+                    Color::new(0.45, 0.90, 1.0, 0.78 * sa),
+                );
+                draw_circle_lines(
+                    cx,
+                    cy_sc,
+                    r_lens - 6. * k,
+                    1.5 * k,
+                    Color::new(0.10, 0.16, 0.22, 0.95 * sa),
+                );
+                // Fine tactical reticle + mil-dot stadia ticks + center glowing dot
+                let line_c = Color::new(0.05, 0.12, 0.16, 0.9 * sa);
+                panel(cx - r_lens, cy_sc - 0.8 * k, r_lens * 2.0, 1.6 * k, line_c);
+                panel(cx - 0.8 * k, cy_sc - r_lens, 1.6 * k, r_lens * 2.0, line_c);
+                for m in 1..=5 {
+                    let off = m as f32 * r_lens * 0.13;
+                    let tw = if m % 2 == 0 { 9. * k } else { 5. * k };
+                    panel(cx + off - 0.8 * k, cy_sc - tw * 0.5, 1.6 * k, tw, line_c);
+                    panel(cx - off - 0.8 * k, cy_sc - tw * 0.5, 1.6 * k, tw, line_c);
+                    panel(cx - tw * 0.5, cy_sc + off - 0.8 * k, tw, 1.6 * k, line_c);
+                    panel(cx - tw * 0.5, cy_sc - off - 0.8 * k, tw, 1.6 * k, line_c);
+                }
+                draw_circle(cx, cy_sc, 3.0 * k, Color::new(0.45, 0.95, 1.0, sa));
+                draw_circle(cx, cy_sc, 1.4 * k, Color::new(1.0, 1.0, 1.0, sa));
+                let scope_text = format!(
+                    "4.5×  狙击镜  ·  测距 {:.0}m",
+                    self.aim_range.clamp(0., 999.)
+                );
+                let pill_w = 212. * k;
+                let pill_y = cy_sc + r_lens * 0.72 - 17. * k;
+                panel(
+                    cx - pill_w * 0.5,
+                    pill_y,
+                    pill_w,
+                    24. * k,
+                    Color::new(0.02, 0.05, 0.12, 0.80 * sa),
+                );
+                text(&scope_text, cx, cy_sc + r_lens * 0.72, 13.5, 0x7ee8ff);
+            } else {
+                let speed_spread = (self.speed / 8.0).clamp(0., 1.) * 6.0;
+                let rec_spread = self.recoil_norm() * 11.0;
+                let base_gap = match self.equipped_firearm {
+                    Some(FirearmKind::Shotgun) => 12.0,
+                    Some(FirearmKind::Flamethrower) => 11.0,
+                    Some(FirearmKind::Minigun) => 9.0,
+                    _ => 6.0,
+                };
+                let gap =
+                    ((base_gap + speed_spread + rec_spread) * (1.0 - 0.62 * ads_k)).max(2.5) * k;
+                let tick_a = if first_person && self.equipped_firearm.is_some() {
+                    (1.0 - (self.ads - 0.45) / 0.40).clamp(0.18, 1.0)
+                } else {
+                    1.0
+                };
+                let bc = c(r_hex);
+                let col = Color::new(bc.r, bc.g, bc.b, tick_a);
+                let thick = 2.0 * k;
+                match self.equipped_firearm {
+                    Some(FirearmKind::Shotgun) => {
+                        let span = 8. * k;
+                        let len = 5. * k;
+                        // 4 corner spread brackets
+                        for sx in [-1.0f32, 1.0f32] {
+                            for sy in [-1.0f32, 1.0f32] {
+                                let bx = cx + sx * (gap + len * 0.5);
+                                let by = cy + sy * (gap + len * 0.5);
+                                draw_bar(bx - if sx > 0. { len } else { 0. }, by, len, thick, col);
+                                draw_bar(
+                                    bx,
+                                    by - if sy > 0. { span * 0.5 } else { 0. },
+                                    thick,
+                                    span * 0.5,
+                                    col,
+                                );
+                            }
+                        }
+                    }
+                    Some(FirearmKind::RocketLauncher | FirearmKind::GrenadeLauncher) => {
+                        let len = 8. * k;
+                        draw_bar(cx - gap - len, cy - thick * 0.5, len, thick, col);
+                        draw_bar(cx + gap, cy - thick * 0.5, len, thick, col);
+                        draw_bar(cx - thick * 0.5, cy - gap - len, thick, len, col);
+                        // 3 vertical ballistic drop stadia ticks below center
+                        for st in 1..=3 {
+                            let sy = cy + gap + st as f32 * 9. * k;
+                            let sw = (12. - st as f32 * 2.) * k;
+                            draw_bar(cx - sw * 0.5, sy, sw, 1.8 * k, col);
+                        }
+                    }
+                    _ => {
+                        let len = 8. * k;
+                        draw_bar(cx - gap - len, cy - thick * 0.5, len, thick, col);
+                        draw_bar(cx + gap, cy - thick * 0.5, len, thick, col);
+                        draw_bar(cx - thick * 0.5, cy - gap - len, thick, len, col);
+                        draw_bar(cx - thick * 0.5, cy + gap, thick, len, col);
+                    }
+                }
+                draw_bar(
+                    cx - 1.5 * k,
+                    cy - 1.5 * k,
+                    3.0 * k,
+                    3.0 * k,
+                    Color::new(1., 1., 1., 0.95),
+                );
+            }
+
+            // Crisp diagonal X hitmarker flash (white normal hit / gold-red double-tick crit)
+            if self.hitmarker_timer > 0. {
+                let ha = (self.hitmarker_timer / 0.16).clamp(0., 1.);
+                let hm_col = if self.hitmarker_crit {
+                    Color::new(1.0, 0.78, 0.24, ha)
+                } else {
+                    Color::new(1.0, 1.0, 1.0, ha)
+                };
+                let inner = 5. * k;
+                let outer = if self.hitmarker_crit {
+                    14. * k
+                } else {
+                    11. * k
+                };
+                let lw = if self.hitmarker_crit {
+                    3.0 * k
+                } else {
+                    2.2 * k
+                };
+                for sx in [-1.0f32, 1.0f32] {
+                    for sy in [-1.0f32, 1.0f32] {
+                        draw_line(
+                            cx + sx * inner,
+                            cy + sy * inner,
+                            cx + sx * outer,
+                            cy + sy * outer,
+                            lw,
+                            hm_col,
+                        );
+                    }
+                }
+                if self.hitmarker_crit {
+                    let red_c = Color::new(1.0, 0.28, 0.18, ha);
+                    for sx in [-1.0f32, 1.0f32] {
+                        for sy in [-1.0f32, 1.0f32] {
+                            draw_line(
+                                cx + sx * (outer + 2. * k),
+                                cy + sy * (outer + 2. * k),
+                                cx + sx * (outer + 6. * k),
+                                cy + sy * (outer + 6. * k),
+                                2.2 * k,
+                                red_c,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hud_with_traits(
+        &self,
+        font: &Font,
+        first_person: bool,
+        icons: &Texture2D,
+        ir_overlay: Option<&Texture2D>,
+        emblems: Option<&Texture2D>,
+        terrain_icons: Option<&Texture2D>,
+        cam: Option<&Camera3D>,
+    ) {
+        if self.extracting() {
+            self.sortie_hud(font, first_person, cam);
+            return;
+        }
+        if self.finished() {
+            self.draw_report(font);
+            return;
+        }
+        let (w, h) = (screen_width(), screen_height());
+        let k = (w / 1160.).min(h / 710.).clamp(0.35, 1.45);
+        let mid = w * 0.5;
         let ui = overlay::Hud::new(font);
         let l = ui.layout;
         let card = |x: f32, y: f32, width: f32, height: f32| {
@@ -260,112 +594,6 @@ impl Raid {
         let major = self.major();
         let group = self.group();
         let ir_a = self.ir_blend().clamp(0.0, 1.0);
-
-        if self.finished() {
-            panel(0., 0., w, h, Color::new(0.02, 0.06, 0.1, 0.56));
-            let win = self.outcome == Result::Won;
-            let accent = if win { MINT } else { RED };
-            let (intact, total_b) = self.intact_buildings_count();
-            let collapsed = self.collapsed_buildings_count();
-            let (grade, score, integrity_pct) = self.victory_grade();
-            let k = (w / 666.).min(h / 382.).min(1.45);
-            let text = |msg: &str, x: f32, y: f32, size: f32, n: u32| {
-                ui.center(msg, x / l.k, y / l.k, size * k / l.k, n, 578. * k / l.k);
-            };
-            let y = h * 0.5 - 168. * k;
-            ui.surface(
-                (mid - 310. * k) / l.k,
-                y / l.k,
-                620. * k / l.k,
-                336. * k / l.k,
-            );
-            panel(mid - 310. * k, y, 620. * k, 4. * k, c(accent));
-            text(
-                "武理人生-南湖    /    奶蛙入侵 · 全校防卫战报",
-                mid,
-                y + 38. * k,
-                15.,
-                CREAM,
-            );
-            text(
-                if win {
-                    "守住南湖校区！"
-                } else if self.life <= 0. {
-                    "血量耗尽"
-                } else {
-                    "南湖校区沦陷"
-                },
-                mid,
-                y + 92. * k,
-                38.,
-                accent,
-            );
-            let mut summary = format!("参战专业：{}  ·  {}", major.name, group.weapon);
-            if win {
-                summary.push_str(&format!("  ·  评分 {grade}（{score} 分）"));
-            }
-            text(
-                &summary,
-                mid,
-                y + 132. * k,
-                16.,
-                if win { 0xffe45e } else { group.tint },
-            );
-            text(
-                &format!(
-                    "战斗 {:.0} 秒    全校完整度 {}%    完好 {} / {}    坍塌 {} 处",
-                    (self.time - INTRO).max(0.),
-                    integrity_pct,
-                    intact,
-                    total_b,
-                    collapsed,
-                ),
-                mid,
-                y + 168. * k,
-                15.5,
-                0xffffff,
-            );
-            text(
-                &format!(
-                    "击败小奶蛙 {} 只    ·    解救同化同学 {} 人    ·    奶蛙剩余血量 {:.0}%",
-                    self.mini_frogs_defeated(),
-                    self.students_rescued(),
-                    self.boss_hp_ratio() * 100.,
-                ),
-                mid,
-                y + 200. * k,
-                15.,
-                MINT,
-            );
-            text(
-                &format!(
-                    "破招 {} 次    ·    弱点暴击 {} 次    ·    拾取结晶 {} 枚    ·    战斗评级 {}",
-                    self.breaks,
-                    self.crits,
-                    self.crystals_collected,
-                    self.style_rank().0
-                ),
-                mid,
-                y + 232. * k,
-                14.5,
-                group.tint,
-            );
-            text(
-                "回车 / R  再战        M / Tab  切换专业        Esc  菜单",
-                mid,
-                y + 286. * k,
-                15.,
-                CREAM,
-            );
-            text(
-                "大小奶蛙模型来源  ·  Naiwa Hub  /  naiwahub.com/zh/assets/3d-models",
-                mid,
-                y + 317. * k,
-                13.,
-                MINT,
-            );
-            return;
-        }
 
         // Tactical FLIR Infrared Thermal Scope full-screen lens, scanlines, heat-lock brackets & scale bar.
         if ir_a > 0.05 && !self.player_in_vehicle {
@@ -650,199 +878,7 @@ impl Raid {
             panel(0., h - 10. * k, w, 10. * k, amb);
         }
 
-        // Dynamic weapon-specific crosshair, hitmarkers & 4.5x Sniper Optical Scope.
-        let show_reticle = (first_person || self.ads > 0.12 || self.equipped_firearm.is_some())
-            && !self.finished()
-            && self.time >= INTRO
-            && !self.player_in_vehicle;
-        if show_reticle {
-            let (cx, cy) = (w * 0.5, h * 0.5);
-            let ads_k = ease(self.ads);
-            let outline = Color::new(0.03, 0.06, 0.10, 0.78);
-            let r_hex = if self.hit_flash > 0.03 {
-                0xfff6cf
-            } else if let Some(fk) = self.equipped_firearm {
-                fk.color()
-            } else {
-                group.tint
-            };
-            let draw_bar = |x: f32, y: f32, bw: f32, bh: f32, col: Color| {
-                panel(
-                    x - 1.,
-                    y - 1.,
-                    bw + 2.,
-                    bh + 2.,
-                    Color::new(outline.r, outline.g, outline.b, outline.a * col.a),
-                );
-                panel(x, y, bw, bh, col);
-            };
-
-            if self.is_scoped_view(first_person) && ir_a <= 0.05 {
-                let sa = ((self.ads - 0.72) / 0.28).clamp(0.0, 1.0);
-                let dark = Color::new(0.012, 0.020, 0.032, 0.99 * sa);
-                let cy_sc = h * 0.50;
-                let r_lens = h * 0.315;
-                // Seamless batched opaque circular 4.5x optical aperture mask (1 draw_mesh call).
-                draw_aperture_mask(cx, cy_sc, r_lens, w.max(h) * 1.15, dark, 72);
-                draw_circle_lines(
-                    cx,
-                    cy_sc,
-                    r_lens,
-                    3.5 * k,
-                    Color::new(0.45, 0.90, 1.0, 0.78 * sa),
-                );
-                draw_circle_lines(
-                    cx,
-                    cy_sc,
-                    r_lens - 6. * k,
-                    1.5 * k,
-                    Color::new(0.10, 0.16, 0.22, 0.95 * sa),
-                );
-                // Fine tactical reticle + mil-dot stadia ticks + center glowing dot
-                let line_c = Color::new(0.05, 0.12, 0.16, 0.9 * sa);
-                panel(cx - r_lens, cy_sc - 0.8 * k, r_lens * 2.0, 1.6 * k, line_c);
-                panel(cx - 0.8 * k, cy_sc - r_lens, 1.6 * k, r_lens * 2.0, line_c);
-                for m in 1..=5 {
-                    let off = m as f32 * r_lens * 0.13;
-                    let tw = if m % 2 == 0 { 9. * k } else { 5. * k };
-                    panel(cx + off - 0.8 * k, cy_sc - tw * 0.5, 1.6 * k, tw, line_c);
-                    panel(cx - off - 0.8 * k, cy_sc - tw * 0.5, 1.6 * k, tw, line_c);
-                    panel(cx - tw * 0.5, cy_sc + off - 0.8 * k, tw, 1.6 * k, line_c);
-                    panel(cx - tw * 0.5, cy_sc - off - 0.8 * k, tw, 1.6 * k, line_c);
-                }
-                draw_circle(cx, cy_sc, 3.0 * k, Color::new(0.45, 0.95, 1.0, sa));
-                draw_circle(cx, cy_sc, 1.4 * k, Color::new(1.0, 1.0, 1.0, sa));
-                let scope_text = format!(
-                    "4.5×  狙击镜  ·  测距 {:.0}m",
-                    self.aim_range.clamp(0., 999.)
-                );
-                let pill_w = 212. * k;
-                let pill_y = cy_sc + r_lens * 0.72 - 17. * k;
-                panel(
-                    cx - pill_w * 0.5,
-                    pill_y,
-                    pill_w,
-                    24. * k,
-                    Color::new(0.02, 0.05, 0.12, 0.80 * sa),
-                );
-                text(&scope_text, cx, cy_sc + r_lens * 0.72, 13.5, 0x7ee8ff);
-            } else {
-                let speed_spread = (self.speed / 8.0).clamp(0., 1.) * 6.0;
-                let rec_spread = self.recoil_norm() * 11.0;
-                let base_gap = match self.equipped_firearm {
-                    Some(FirearmKind::Shotgun) => 12.0,
-                    Some(FirearmKind::Flamethrower) => 11.0,
-                    Some(FirearmKind::Minigun) => 9.0,
-                    _ => 6.0,
-                };
-                let gap =
-                    ((base_gap + speed_spread + rec_spread) * (1.0 - 0.62 * ads_k)).max(2.5) * k;
-                let tick_a = if first_person && self.equipped_firearm.is_some() {
-                    (1.0 - (self.ads - 0.45) / 0.40).clamp(0.18, 1.0)
-                } else {
-                    1.0
-                };
-                let bc = c(r_hex);
-                let col = Color::new(bc.r, bc.g, bc.b, tick_a);
-                let thick = 2.0 * k;
-                match self.equipped_firearm {
-                    Some(FirearmKind::Shotgun) => {
-                        let span = 8. * k;
-                        let len = 5. * k;
-                        // 4 corner spread brackets
-                        for sx in [-1.0f32, 1.0f32] {
-                            for sy in [-1.0f32, 1.0f32] {
-                                let bx = cx + sx * (gap + len * 0.5);
-                                let by = cy + sy * (gap + len * 0.5);
-                                draw_bar(bx - if sx > 0. { len } else { 0. }, by, len, thick, col);
-                                draw_bar(
-                                    bx,
-                                    by - if sy > 0. { span * 0.5 } else { 0. },
-                                    thick,
-                                    span * 0.5,
-                                    col,
-                                );
-                            }
-                        }
-                    }
-                    Some(FirearmKind::RocketLauncher | FirearmKind::GrenadeLauncher) => {
-                        let len = 8. * k;
-                        draw_bar(cx - gap - len, cy - thick * 0.5, len, thick, col);
-                        draw_bar(cx + gap, cy - thick * 0.5, len, thick, col);
-                        draw_bar(cx - thick * 0.5, cy - gap - len, thick, len, col);
-                        // 3 vertical ballistic drop stadia ticks below center
-                        for st in 1..=3 {
-                            let sy = cy + gap + st as f32 * 9. * k;
-                            let sw = (12. - st as f32 * 2.) * k;
-                            draw_bar(cx - sw * 0.5, sy, sw, 1.8 * k, col);
-                        }
-                    }
-                    _ => {
-                        let len = 8. * k;
-                        draw_bar(cx - gap - len, cy - thick * 0.5, len, thick, col);
-                        draw_bar(cx + gap, cy - thick * 0.5, len, thick, col);
-                        draw_bar(cx - thick * 0.5, cy - gap - len, thick, len, col);
-                        draw_bar(cx - thick * 0.5, cy + gap, thick, len, col);
-                    }
-                }
-                draw_bar(
-                    cx - 1.5 * k,
-                    cy - 1.5 * k,
-                    3.0 * k,
-                    3.0 * k,
-                    Color::new(1., 1., 1., 0.95),
-                );
-            }
-
-            // Crisp diagonal X hitmarker flash (white normal hit / gold-red double-tick crit)
-            if self.hitmarker_timer > 0. {
-                let ha = (self.hitmarker_timer / 0.16).clamp(0., 1.);
-                let hm_col = if self.hitmarker_crit {
-                    Color::new(1.0, 0.78, 0.24, ha)
-                } else {
-                    Color::new(1.0, 1.0, 1.0, ha)
-                };
-                let inner = 5. * k;
-                let outer = if self.hitmarker_crit {
-                    14. * k
-                } else {
-                    11. * k
-                };
-                let lw = if self.hitmarker_crit {
-                    3.0 * k
-                } else {
-                    2.2 * k
-                };
-                for sx in [-1.0f32, 1.0f32] {
-                    for sy in [-1.0f32, 1.0f32] {
-                        draw_line(
-                            cx + sx * inner,
-                            cy + sy * inner,
-                            cx + sx * outer,
-                            cy + sy * outer,
-                            lw,
-                            hm_col,
-                        );
-                    }
-                }
-                if self.hitmarker_crit {
-                    let red_c = Color::new(1.0, 0.28, 0.18, ha);
-                    for sx in [-1.0f32, 1.0f32] {
-                        for sy in [-1.0f32, 1.0f32] {
-                            draw_line(
-                                cx + sx * (outer + 2. * k),
-                                cy + sy * (outer + 2. * k),
-                                cx + sx * (outer + 6. * k),
-                                cy + sy * (outer + 6. * k),
-                                2.2 * k,
-                                red_c,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
+        self.reticle(font, first_person);
         let top = 16. * k;
         let phase_text = if self.stagger_timer > 0. {
             "破招虚弱"

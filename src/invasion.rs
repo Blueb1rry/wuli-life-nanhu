@@ -16,6 +16,8 @@ macro_rules! raid_asset {
     }};
 }
 mod draw;
+mod extraction;
+pub(crate) const DROP_NAMES: [&str; 3] = ["广场北沿", "广场西沿", "广场东沿"];
 mod footing;
 mod frog;
 mod hud;
@@ -25,7 +27,6 @@ mod mini_walls;
 mod naiwa;
 mod navigation;
 mod support;
-#[cfg(any(target_arch = "wasm32", test))]
 mod touch;
 pub(crate) mod vfx;
 #[cfg(target_arch = "wasm32")]
@@ -113,8 +114,15 @@ pub(crate) struct MiniFrog {
 
 impl MiniFrog {
     const SIZE: f32 = 0.32;
+    fn floor(&self) -> f32 {
+        if self.student == usize::MAX {
+            extraction::floor(self.pos)
+        } else {
+            ground(self.pos)
+        }
+    }
     fn origin(&self) -> Vec3 {
-        xyz(self.pos, ground(self.pos) + self.y)
+        xyz(self.pos, self.floor() + self.y)
     }
     fn scale(&self) -> f32 {
         Self::SIZE * if self.elite { 2.011125 } else { 1.557 }
@@ -923,6 +931,8 @@ struct Input {
     fire: bool,
     ads: bool,
     dash: bool,
+    reload: bool,
+    inspect: bool,
     cast: Option<usize>,
     ultimate: bool,
     professional: bool,
@@ -1081,7 +1091,8 @@ pub(crate) struct LivePlayer {
     pub(crate) cam_up: Vec3,
 }
 pub(crate) struct Raid {
-    #[cfg(target_arch = "wasm32")]
+    sortie: Option<Box<extraction::Sortie>>,
+    mantle: Option<(f32, f32, Vec3)>,
     magazine: touch::Magazine,
     time: f32,
     end_time: f32,
@@ -1276,7 +1287,8 @@ pub(crate) struct Raid {
 impl Default for Raid {
     fn default() -> Self {
         Self {
-            #[cfg(target_arch = "wasm32")]
+            sortie: None,
+            mantle: None,
             magazine: touch::Magazine::default(),
             time: 0.,
             end_time: 0.,
@@ -1500,6 +1512,10 @@ impl Raid {
 
 impl Game {
     pub(crate) fn start_invasion(&mut self, major: usize) {
+        self.setup_raid(major);
+        self.lb.begin_run(leaderboard::BoardKey::InvasionScore);
+    }
+    fn setup_raid(&mut self, major: usize) {
         let preferences = (
             self.raid.difficulty,
             self.raid.aim_assist,
@@ -1514,7 +1530,6 @@ impl Game {
         self.mode = PlayMode::Invasion;
         self.pursuit = None;
         self.lb_invasion_submitted = false;
-        self.lb.begin_run(leaderboard::BoardKey::InvasionScore);
         self.raid.career.id = major % majors::MAJORS.len();
         self.raid.unlocked[FirearmKind::AssaultRifle.index()] = true;
         self.raid.ammo[FirearmKind::AssaultRifle.index()] = 90;
@@ -1540,6 +1555,11 @@ impl Game {
             return;
         }
         self.raid.prepare_scene(scene);
+        if self.raid.extracting() {
+            self.raid.prepare_hall(scene);
+            self.raid.populate_sortie();
+            return;
+        }
         if let Some(grid) = self.raid.mini_walls.as_ref() {
             let walkers = [pt(-12., 18.), pt(14., 19.), pt(-8., 24.), pt(10., 26.)]
                 .into_iter()
@@ -1557,7 +1577,11 @@ impl Game {
         // Keep only the physical torso push-out around the roaming frog so players can roam the campus.
         let eye = self.h + self.motion.head_height() + street::ground(self.p);
         self.prepare_invasion_scene(scene);
-        let pushed = frog_collision(self.p, self.h, eye, &self.raid);
+        let pushed = if self.raid.extracting() {
+            self.p
+        } else {
+            frog_collision(self.p, self.h, eye, &self.raid)
+        };
         if pushed != self.p && self.raid.footing.visible(self.p, self.raid.frog_pos) {
             self.p = self
                 .raid
@@ -1569,11 +1593,19 @@ impl Game {
         // Only Milk-Frog is hostile in Invasion mode: guarantee no police/guard pursuit ever activates.
         self.pursuit = None;
         let first = self.eye_view();
-        let can_ads = !self.bird && !self.bike && !self.driving;
+        self.raid.mantle = if self.raid.extracting() {
+            self.motion.mantle_phase()
+        } else {
+            None
+        };
+        if self.raid.mantle.is_some() {
+            self.raid.ads = 0.;
+        }
+        let can_ads = !self.bird && !self.bike && !self.driving && self.raid.mantle.is_none();
         if !can_ads {
             self.raid.clear_ads();
         }
-        let wheel_y = if first && can_ads && !self.raid.ir_active() {
+        let wheel_y = if (first || self.raid.extracting()) && can_ads && !self.raid.ir_active() {
             mouse_wheel().1
         } else {
             0.
@@ -1587,17 +1619,26 @@ impl Game {
         } else {
             0
         };
-        if is_key_pressed(F3) {
+        if !self.raid.extracting() && is_key_pressed(F3) {
             self.raid.cycle_difficulty();
         }
-        if is_key_pressed(U) {
+        if !self.raid.extracting() && is_key_pressed(U) {
             self.raid.toggle_aim_assist();
         }
         let fire = keys.firing() && can_ads;
+        let reload = self.raid.extracting() && is_key_pressed(R);
+        #[cfg(target_arch = "wasm32")]
+        // The web adapter drains queued taps when read. Share one snapshot.
+        let buttons = if controls::touch_screen() {
+            controls::nanhu_touch(-4)
+        } else {
+            0
+        };
+        #[cfg(target_arch = "wasm32")]
+        let reload = reload || self.raid.extracting() && buttons & 4 != 0;
         #[cfg(target_arch = "wasm32")]
         let fire = if controls::touch_screen() {
-            let buttons = controls::nanhu_touch(-4);
-            if buttons & 2 != 0 && can_ads {
+            if buttons & 2 != 0 && can_ads && !self.raid.blade_active() {
                 self.raid.toggle_ads();
             }
             let equipped = self
@@ -1605,9 +1646,11 @@ impl Game {
                 .equipped_firearm
                 .filter(|_| can_ads && !self.raid.finished());
             let total = equipped.map_or(0, |kind| self.raid.ammo[kind.index()]);
-            self.raid
-                .magazine
-                .advance(equipped, total, dt, buttons & 4 != 0)
+            (self.raid.extracting()
+                || self
+                    .raid
+                    .magazine
+                    .advance(equipped, total, dt, buttons & 4 != 0))
                 && can_ads
                 && cycle_dir == 0
                 && (fire || buttons & 1 != 0)
@@ -1617,9 +1660,20 @@ impl Game {
         let input = Input {
             movement: Vec2::ZERO,
             fire,
-            // Live ADS is driven solely by `self.raid.ads_toggled` (click right-click / IR toggle in main.rs).
-            ads: false,
+            // In a solo run the aim button becomes a heavy strike while carrying a blade.
+            ads: self.raid.blade_active() && can_ads && {
+                #[cfg(target_arch = "wasm32")]
+                let tapped = buttons & 2 != 0;
+                #[cfg(not(target_arch = "wasm32"))]
+                let tapped = false;
+                tapped
+                    || is_mouse_button_down(MouseButton::Right)
+                    || is_mouse_button_pressed(MouseButton::Right)
+            },
             dash: false,
+            reload,
+            inspect: self.raid.blade_active()
+                && (is_key_pressed(F) || (is_key_down(F) && self.raid.looping_inspect())),
             cast: [Key1, Key2, Key3, Key4, Key5, Key6]
                 .into_iter()
                 .position(is_key_pressed),
@@ -1627,7 +1681,7 @@ impl Game {
             professional: is_key_pressed(E) && !(self.has_firearm_rig() && self.raid.ads_toggled),
             cycle_weapon: cycle_dir != 0,
             cycle_dir,
-            toggle_briefing: is_key_pressed(K),
+            toggle_briefing: !self.raid.extracting() && is_key_pressed(K),
             dismiss_briefing: is_key_pressed(Enter) || is_key_pressed(Space),
         };
         let cam = self.camera(&scene.walls);
@@ -1644,7 +1698,11 @@ impl Game {
             pitch: if first { self.head_pitch } else { self.pitch },
             speed: self.velocity.length(),
             dodging: self.dodge_timer > 0.,
-            airborne: self.h > ground(self.p) + 0.45,
+            airborne: if self.raid.extracting() {
+                !self.motion.grounded
+            } else {
+                self.h > ground(self.p) + 0.45
+            },
             first_person: first,
             in_vehicle: self.driving || self.bike,
             mouse_delta: keys.mouse,
@@ -1737,9 +1795,601 @@ impl Raid {
     pub(crate) fn fight_duration_ms(&self) -> u32 {
         ((self.time - INTRO).max(0.) * 1000.).round() as u32
     }
-    pub(crate) fn end_time(&self) -> f32 {
+    pub(crate) fn restart_ready(&self) -> bool {
+        self.end_time > 0.85
+    }
+    pub(super) fn end_time(&self) -> f32 {
         self.end_time
     }
+}
+
+#[cfg(pro_edition)]
+impl Raid {
+    pub(crate) fn init_freeplay(&mut self, ammo_mult: f32, all_firearms: bool) {
+        *self = Self::default();
+        self.briefing_open = false;
+        self.briefing_timer = 0.;
+        self.mini_frogs.clear();
+        self.assimilated_students.clear();
+        self.infection_bolts.clear();
+        self.weak_spot = None;
+        self.sonic_waves.clear();
+        self.sonic_laugh_timer = 0.;
+        self.sonic_screen_fx = 0.;
+        self.frog_pos = pt(99999., 99999.);
+        self.pickups = default_weapon_pickups();
+        let mult = ammo_mult.clamp(1.0, 8.0);
+        for kind in FirearmKind::ALL {
+            let idx = kind.index();
+            let enable =
+                all_firearms || matches!(kind, FirearmKind::AssaultRifle | FirearmKind::Shotgun);
+            self.unlocked[idx] = enable;
+            if enable {
+                let scaled = (kind.max_ammo() as f32 * mult).round().min(u16::MAX as f32) as u16;
+                self.ammo[idx] = scaled.max(kind.max_ammo());
+            }
+        }
+        self.equipped_firearm = Some(FirearmKind::AssaultRifle);
+        self.equip_anim = 1.;
+        self.banner = "畅玩模式已开启 · 左键开火  右键开关镜  T/中键红外  1-8切枪  K修复全校";
+        self.message = 4.5;
+    }
+
+    pub(crate) fn repair_all_buildings(&mut self) {
+        self.buildings = default_campus_buildings();
+        self.section_hp = [100.; 6];
+        self.impact = 0.;
+        self.pending_shock = None;
+        self.chunks.clear();
+        self.firearm_projs.clear();
+        self.bursts.clear();
+        self.particles.clear();
+        self.sync_boxue_mirrors();
+        self.tell("全校 14 处建筑已一键复原");
+    }
+
+    pub(crate) fn select_firearm_slot(&mut self, slot: Option<usize>) {
+        match slot {
+            None => {
+                if self.equipped_firearm.is_some() {
+                    self.equipped_firearm = None;
+                    self.clear_ads();
+                    self.equip_anim = 0.;
+                    self.tell("切换回徒手 / 日常武器");
+                }
+            }
+            Some(i) if i < FirearmKind::COUNT => {
+                let kind = FirearmKind::ALL[i];
+                if self.unlocked[kind.index()] {
+                    if self.equipped_firearm != Some(kind) {
+                        self.equipped_firearm = Some(kind);
+                        self.equip_anim = 0.;
+                        self.pump_anim = 0.;
+                    }
+                    self.tell(match kind {
+                        FirearmKind::AssaultRifle => "装备：突击步枪",
+                        FirearmKind::Smg => "装备：战术冲锋枪",
+                        FirearmKind::Shotgun => "装备：战术霰弹枪",
+                        FirearmKind::SniperRifle => "装备：重型狙击步枪（4.5×倍镜）",
+                        FirearmKind::Minigun => "装备：加特林机枪",
+                        FirearmKind::GrenadeLauncher => "装备：榴弹发射器",
+                        FirearmKind::RocketLauncher => "装备：反坦克火箭筒",
+                        FirearmKind::Flamethrower => "装备：火焰喷射器",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn firearm_unlocked(&self, kind: FirearmKind) -> bool {
+        self.unlocked[kind.index()]
+    }
+
+    pub(crate) fn hitmarker_state(&self) -> (f32, bool) {
+        (self.hitmarker_timer, self.hitmarker_crit)
+    }
+
+    pub(crate) fn freeplay_banner(&self) -> Option<&'static str> {
+        (self.message > 0. && !self.banner.is_empty()).then_some(self.banner)
+    }
+
+    pub(crate) fn snapshot_loadout(
+        &self,
+    ) -> (
+        [bool; FirearmKind::COUNT],
+        [u16; FirearmKind::COUNT],
+        Option<FirearmKind>,
+    ) {
+        (self.unlocked, self.ammo, self.equipped_firearm)
+    }
+
+    pub(crate) fn restore_loadout(
+        &mut self,
+        unlocked: [bool; FirearmKind::COUNT],
+        mut ammo: [u16; FirearmKind::COUNT],
+        equipped: Option<FirearmKind>,
+    ) {
+        self.briefing_open = false;
+        self.briefing_timer = 0.;
+        self.mini_frogs.clear();
+        self.assimilated_students.clear();
+        self.infection_bolts.clear();
+        self.weak_spot = None;
+        self.sonic_waves.clear();
+        self.sonic_laugh_timer = 0.;
+        self.sonic_screen_fx = 0.;
+        self.frog_pos = pt(99999., 99999.);
+        self.unlocked = unlocked;
+        for kind in FirearmKind::ALL {
+            let idx = kind.index();
+            if self.unlocked[idx] && ammo[idx] == 0 {
+                ammo[idx] = kind.pickup_ammo().max(1);
+            }
+        }
+        self.ammo = ammo;
+        self.equipped_firearm = equipped.filter(|k| self.unlocked[k.index()]).or_else(|| {
+            FirearmKind::ALL
+                .into_iter()
+                .find(|k| self.unlocked[k.index()])
+        });
+        self.equip_anim = 1.;
+        self.clear_ads();
+        self.banner = "已重生 · 畅玩热武器与弹药已保留";
+        self.message = 2.8;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_freeplay_firearms(
+        &mut self,
+        dt: f32,
+        lite: bool,
+        live: LivePlayer,
+        fire: bool,
+        cycle_dir: i8,
+        dmg_mult: f32,
+        blast_mult: f32,
+        ammo_mult: f32,
+        aim_override: Option<Vec3>,
+    ) -> (Vec<FreeplayImpact>, bool) {
+        let dt = dt.clamp(0., 0.1);
+        self.time += dt;
+        self.message = (self.message - dt).max(0.);
+        self.player = live.pos;
+        self.player_h = live.h;
+        self.player_eye_h = live.eye_h;
+        self.player_face = live.face;
+        self.player_yaw = live.yaw;
+        self.player_pitch = live.pitch;
+        self.player_dodging = live.dodging;
+        self.player_airborne = live.airborne;
+        self.player_first_person = live.first_person;
+        self.player_in_vehicle = live.in_vehicle;
+        self.speed = live.speed;
+        self.aim_cam_pos = live.cam_pos;
+        self.aim_cam_fwd = live.cam_fwd;
+        self.aim_cam_right = live.cam_right;
+        self.aim_cam_up = live.cam_up;
+        self.frog_pos = pt(99999., 99999.);
+
+        let ads_speed = self.equipped_firearm.map_or(7.5, FirearmKind::ads_speed);
+        let ads_goal = if self.ads_toggled && !live.in_vehicle {
+            1.
+        } else {
+            0.
+        };
+        self.ads += (ads_goal - self.ads) * (1. - (-dt * ads_speed).exp());
+        let ir_goal = if self.ir_scope && !live.in_vehicle {
+            1.
+        } else {
+            0.
+        };
+        self.ir_blend += (ir_goal - self.ir_blend) * (1. - (-dt * 11.).exp());
+        self.firearm_cd = (self.firearm_cd - dt).max(0.);
+        self.muzzle_flash = (self.muzzle_flash - dt).max(0.);
+        self.hitmarker_timer = (self.hitmarker_timer - dt).max(0.);
+        self.equip_anim = (self.equip_anim + dt * 4.5).min(1.);
+        self.pump_anim = (self.pump_anim - dt * 2.4).max(0.);
+        self.recoil_z *= (-dt * 16.).exp();
+        self.recoil_pitch *= (-dt * 13.).exp();
+        self.recoil_roll *= (-dt * 14.).exp();
+        self.impact = (self.impact - dt).max(0.);
+        self.cast_timer = (self.cast_timer - dt).max(0.);
+        self.resupply(dt, ammo_mult);
+        if self.laser && !live.in_vehicle && self.has_equipped_firearm() {
+            let (o, d) = self.aim_ray();
+            let (_, range) = self.resolve_aim_point(o, d);
+            self.aim_range = aim_override.map_or(range, |point| range.min(point.distance(o)));
+        }
+        self.step_sway(live.mouse_delta, dt);
+        self.recover_recoil(dt);
+
+        if cycle_dir != 0 && !live.in_vehicle {
+            self.cycle_firearm_dir(cycle_dir);
+        }
+        let mut fired_now = false;
+        if fire
+            && !live.in_vehicle
+            && self.firearm_cd <= 0.
+            && let Some(fk) = self.equipped_firearm
+        {
+            self.fire_firearm_with_aim(fk, aim_override);
+            fired_now = true;
+        }
+
+        // Collect supply crates for generous ammo top-up in Freeplay.
+        let max_cap = ammo_mult.clamp(1.0, 8.0);
+        let mut crate_fx: Vec<(Vec2, u32)> = Vec::new();
+        for pk in &mut self.pickups {
+            if pk.picked || live.pos.distance(pk.pos) >= 4.0 {
+                continue;
+            }
+            let idx = pk.kind.index();
+            let cap = (pk.kind.max_ammo() as f32 * max_cap)
+                .round()
+                .min(u16::MAX as f32) as u16;
+            if self.ammo[idx] < cap {
+                pk.picked = true;
+                self.unlocked[idx] = true;
+                self.ammo[idx] = self.ammo[idx]
+                    .saturating_add((pk.kind.pickup_ammo() as f32 * max_cap).round() as u16)
+                    .min(cap);
+                crate_fx.push((pk.pos, pk.kind.color()));
+            }
+        }
+        for (pos, color) in crate_fx {
+            self.push_burst(
+                xyz(pos, ground(pos) + 1.3),
+                0.38,
+                4.5,
+                color,
+                BurstKind::Starburst,
+            );
+            self.tell("补给成功 · 弹药已大量补充");
+        }
+
+        // Advance projectiles without Boss hit volume; emit impact events for crowd/props/buildings.
+        let cap = if lite { 140 } else { 280 };
+        let mut impacts = Vec::new();
+        let mut projs = std::mem::take(&mut self.firearm_projs);
+        let mut kept_idx = 0usize;
+        projs.retain_mut(|pr| {
+            pr.age += dt;
+            if pr.age >= pr.life {
+                return false;
+            }
+            match pr.kind {
+                FirearmKind::GrenadeLauncher => pr.vel.y -= 18.5 * dt,
+                FirearmKind::RocketLauncher => pr.vel.y -= 2.2 * dt,
+                FirearmKind::Flamethrower => pr.vel.y += 2.6 * dt,
+                _ => {}
+            }
+            let old_pos = pr.pos;
+            let prev = if pr.age <= dt + 1e-5 {
+                pr.origin
+            } else {
+                old_pos
+            };
+            pr.pos += pr.vel * dt;
+            let dir_xz = pr.vel.xz().normalize_or_zero();
+            let explosive = pr.kind.is_explosive();
+            let dmg = pr.kind.boss_damage() * dmg_mult.clamp(0.8, 5.0);
+            let blast_r = if pr.kind == FirearmKind::RocketLauncher {
+                18.0 * blast_mult.clamp(1.0, 5.0)
+            } else if pr.kind == FirearmKind::GrenadeLauncher {
+                13.5 * blast_mult.clamp(1.0, 5.0)
+            } else if pr.kind == FirearmKind::Flamethrower {
+                2.6
+            } else {
+                0.0
+            };
+
+            let mid = prev.lerp(pr.pos, 0.5);
+            if let Some(bid) = self
+                .hit_building_at(mid)
+                .or_else(|| self.hit_building_at(pr.pos))
+            {
+                self.impact_audio(pr.kind, ImpactSound::Masonry);
+                self.hitmarker_timer = self.hitmarker_timer.max(0.14);
+                self.damage_building(
+                    bid,
+                    pr.kind.building_damage() * blast_mult.clamp(1.0, 5.0),
+                    true,
+                );
+                self.push_burst(
+                    pr.pos,
+                    if explosive { 0.68 } else { 0.25 },
+                    if explosive {
+                        15.0
+                    } else if pr.kind == FirearmKind::Flamethrower {
+                        5.4
+                    } else {
+                        4.2
+                    },
+                    pr.kind.color(),
+                    if explosive || pr.kind == FirearmKind::Flamethrower {
+                        BurstKind::Fireball
+                    } else {
+                        BurstKind::Starburst
+                    },
+                );
+                self.spawn_hit_sparks(pr.pos, 0xffaa44, if explosive { 22 } else { 5 });
+                if explosive {
+                    self.apply_destruction_shockwave(pr.pos.xz(), 14., 9.0, 0.);
+                }
+                impacts.push(FreeplayImpact {
+                    prev,
+                    pos: pr.pos,
+                    dir_xz,
+                    damage: dmg,
+                    blast_radius: blast_r,
+                    explosive,
+                    detonated: true,
+                    proj_index: None,
+                    kind: pr.kind,
+                });
+                return false;
+            }
+            if pr.pos.y <= ground(pr.pos.xz()) + 0.14 {
+                self.impact_audio(pr.kind, ImpactSound::Dirt);
+                if explosive {
+                    self.push_burst(
+                        pr.pos + Vec3::Y * 0.6,
+                        0.66,
+                        (blast_r * 0.78).min(24.),
+                        0xff8a30,
+                        BurstKind::Fireball,
+                    );
+                    self.spawn_hit_sparks(pr.pos + Vec3::Y * 0.5, 0xffae42, 20);
+                    for bid in 0..CAMPUS_BUILDING_COUNT {
+                        if !self.buildings[bid].broken
+                            && pr.pos.xz().distance(building_anchor(bid))
+                                < blast_r
+                                    + if bid < 6 {
+                                        0.
+                                    } else {
+                                        self.buildings[bid].radius * 0.45
+                                    }
+                        {
+                            self.damage_building(
+                                bid,
+                                pr.kind.building_damage() * 0.9 * blast_mult.clamp(1.0, 5.0),
+                                true,
+                            );
+                        }
+                    }
+                    self.apply_destruction_shockwave(pr.pos.xz(), blast_r * 0.75, 9.5, 0.);
+                } else if pr.kind == FirearmKind::Flamethrower {
+                    self.push_burst(
+                        pr.pos + Vec3::Y * 0.35,
+                        0.28,
+                        3.8,
+                        0xff7b29,
+                        BurstKind::Fireball,
+                    );
+                } else {
+                    self.spawn_hit_sparks(pr.pos + Vec3::Y * 0.2, 0xe8d9b8, 3.min(cap / 40));
+                }
+                impacts.push(FreeplayImpact {
+                    prev,
+                    pos: pr.pos,
+                    dir_xz,
+                    damage: dmg,
+                    blast_radius: blast_r,
+                    explosive,
+                    detonated: true,
+                    proj_index: None,
+                    kind: pr.kind,
+                });
+                return false;
+            }
+            // Guards can now pursue on roofs above the old 18 metre cutoff.
+            impacts.push(FreeplayImpact {
+                prev,
+                pos: pr.pos,
+                dir_xz,
+                damage: dmg,
+                blast_radius: blast_r,
+                explosive,
+                detonated: false,
+                proj_index: Some(kept_idx),
+                kind: pr.kind,
+            });
+            kept_idx += 1;
+            true
+        });
+        self.firearm_projs = projs;
+        self.step_buildings(dt);
+        self.bursts.retain_mut(|b| {
+            b.age += dt;
+            b.age < b.life
+        });
+        self.particles.retain_mut(|p| {
+            p.age += dt;
+            p.vel.y -= p.gravity * dt;
+            p.pos += p.vel * dt;
+            p.age < p.life
+        });
+        self.update_collapse_chunks(dt, cap);
+        (impacts, fired_now)
+    }
+
+    pub(crate) fn consume_freeplay_projs(
+        &mut self,
+        hits: &[(usize, Vec3, FirearmKind, f32, bool)],
+        blast_mult: f32,
+    ) {
+        if hits.is_empty() || self.firearm_projs.is_empty() {
+            return;
+        }
+        let mut remove = vec![false; self.firearm_projs.len()];
+        for &(idx, hit_pos, kind, blast_r, explosive) in hits {
+            if idx >= remove.len() || remove[idx] {
+                continue;
+            }
+            remove[idx] = true;
+            self.impact_audio(kind, ImpactSound::Target);
+            if explosive {
+                self.push_burst(
+                    hit_pos + Vec3::Y * 0.4,
+                    0.66,
+                    (blast_r * 0.78).min(24.),
+                    0xff8a30,
+                    BurstKind::Fireball,
+                );
+                self.spawn_hit_sparks(hit_pos + Vec3::Y * 0.4, 0xffae42, 20);
+                for bid in 0..CAMPUS_BUILDING_COUNT {
+                    if !self.buildings[bid].broken
+                        && hit_pos.xz().distance(building_anchor(bid))
+                            < blast_r
+                                + if bid < 6 {
+                                    0.
+                                } else {
+                                    self.buildings[bid].radius * 0.45
+                                }
+                    {
+                        self.damage_building(
+                            bid,
+                            kind.building_damage() * 0.9 * blast_mult.clamp(1.0, 5.0),
+                            true,
+                        );
+                    }
+                }
+                self.apply_destruction_shockwave(hit_pos.xz(), blast_r * 0.75, 9.5, 0.);
+            } else if kind == FirearmKind::Flamethrower {
+                self.push_burst(
+                    hit_pos + Vec3::Y * 0.25,
+                    0.28,
+                    3.8,
+                    0xff7b29,
+                    BurstKind::Fireball,
+                );
+            } else {
+                self.spawn_hit_sparks(hit_pos, 0xffd27a, 4);
+            }
+        }
+        let mut i = 0usize;
+        self.firearm_projs.retain(|_| {
+            let keep = !remove[i];
+            i += 1;
+            keep
+        });
+    }
+
+    pub(crate) fn mark_freeplay_hit(&mut self, crit: bool) {
+        self.hitmarker_timer = self.hitmarker_timer.max(if crit { 0.20 } else { 0.13 });
+        self.hitmarker_crit = crit;
+        self.hit_sfx = self.hit_sfx.max(if crit { 2 } else { 1 });
+        self.impact_sound = self.impact_sound.max(Some(ImpactSound::Target));
+    }
+
+    pub(crate) fn draw_freeplay_ir_overlay(
+        &self,
+        font: &Font,
+        ir_overlay: Option<&Texture2D>,
+        cam: &Camera3D,
+    ) {
+        let ir_a = self.ir_blend().clamp(0.0, 1.0);
+        if ir_a <= 0.02 {
+            return;
+        }
+        let _ = cam;
+        let (w, h) = (screen_width(), screen_height());
+        let k = (w / 1160.).min(h / 710.).clamp(0.35, 1.45);
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let lens_r = h.min(w) * 0.44;
+        if let Some(tex) = ir_overlay {
+            draw_texture_ex(
+                tex,
+                0.,
+                0.,
+                Color::new(1., 1., 1., 0.88 * ir_a),
+                DrawTextureParams {
+                    dest_size: Some(vec2(w, h)),
+                    ..Default::default()
+                },
+            );
+        }
+        draw_aperture_mask_fp(
+            cx,
+            cy,
+            lens_r,
+            w.max(h) * 1.15,
+            Color::new(0.01, 0.02, 0.06, 0.90 * ir_a),
+        );
+        draw_circle_lines(
+            cx,
+            cy,
+            lens_r,
+            2.2 * k,
+            Color::new(0.28, 0.92, 1.0, 0.78 * ir_a),
+        );
+        let gap = 14. * k;
+        let arm = 58. * k;
+        let col = Color::new(0.38, 1.0, 0.94, 0.92 * ir_a);
+        draw_line(cx - arm, cy, cx - gap, cy, 1.6 * k, col);
+        draw_line(cx + gap, cy, cx + arm, cy, 1.6 * k, col);
+        draw_line(cx, cy - arm, cx, cy - gap, 1.6 * k, col);
+        draw_line(cx, cy + gap, cx, cy + arm, 1.6 * k, col);
+        draw_circle(cx, cy, 2.8 * k, Color::new(1.0, 0.35, 0.25, ir_a));
+        let info = format!("IR {:.1}× · 滚轮缩放 · T/中键退出", self.ir_zoom);
+        draw_text_ex(
+            &info,
+            cx - 125. * k,
+            cy + lens_r - 22. * k,
+            TextParams {
+                font: Some(font),
+                font_size: (13. * k).round().max(10.) as u16,
+                color: Color::new(0.85, 0.98, 1.0, 0.92 * ir_a),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[cfg(pro_edition)]
+fn draw_aperture_mask_fp(cx: f32, cy: f32, r_inner: f32, r_outer: f32, col: Color) {
+    let steps = 48usize;
+    let mut mesh = Mesh {
+        vertices: Vec::with_capacity((steps + 1) * 2),
+        indices: Vec::with_capacity(steps * 6),
+        texture: None,
+    };
+    for i in 0..=steps {
+        let a = i as f32 * TAU / steps as f32;
+        let (sa, ca) = a.sin_cos();
+        mesh.vertices.push(Vertex::new2(
+            vec3(cx + ca * r_inner, cy + sa * r_inner, 0.),
+            Vec2::ZERO,
+            col,
+        ));
+        mesh.vertices.push(Vertex::new2(
+            vec3(cx + ca * r_outer, cy + sa * r_outer, 0.),
+            Vec2::ZERO,
+            col,
+        ));
+    }
+    for i in 0..steps as u16 {
+        let base = i * 2;
+        mesh.indices
+            .extend([base, base + 1, base + 3, base, base + 3, base + 2]);
+    }
+    draw_mesh(&mesh);
+}
+
+#[cfg(pro_edition)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreeplayImpact {
+    pub(crate) prev: Vec3,
+    pub(crate) pos: Vec3,
+    pub(crate) dir_xz: Vec2,
+    pub(crate) damage: f32,
+    pub(crate) blast_radius: f32,
+    pub(crate) explosive: bool,
+    pub(crate) detonated: bool,
+    pub(crate) proj_index: Option<usize>,
+    pub(crate) kind: FirearmKind,
 }
 
 impl Raid {
@@ -1805,7 +2455,7 @@ impl Raid {
         });
     }
     fn apply_aim_assist(&self, ray_o: Vec3, ray_d: Vec3, fallback: Vec3) -> Vec3 {
-        if !self.aim_assist {
+        if !self.aim_assist || (self.extracting() && !controls::touch_screen()) {
             return fallback;
         }
         // Soft ~6.2 degree magnetic cone: assists tracking fast targets without wrestling mouse control.
@@ -3008,7 +3658,11 @@ impl Raid {
         }
         let student = f.student;
         // Overkill and repeated hits on a depleted target cannot multiply the link.
-        let linked = (actual * 0.6).min(self.hp.max(0.));
+        let linked = if self.sortie.is_some() {
+            0.
+        } else {
+            (actual * 0.6).min(self.hp.max(0.))
+        };
         self.hp -= linked;
         self.support.linked += linked;
         self.hit_flash = 0.095;
@@ -3018,20 +3672,30 @@ impl Raid {
         let pos = f.pos;
         let elite = f.elite;
         if dead {
+            let floor = f.floor();
             self.mini_frogs.swap_remove(idx);
             self.mini_frogs_defeated += 1;
-            self.restore(student, pos);
+            if let Some(run) = &mut self.sortie {
+                run.drop_pack(pos, elite);
+                self.hitmarker_crit = true;
+            } else {
+                self.restore(student, pos);
+            }
             self.add_style(if elite { 12. } else { 8. });
             self.mana = (self.mana + 6.).min(MAX_MANA);
             self.charge = (self.charge + 6.).min(100.);
             self.push_burst(
-                xyz(pos, ground(pos) + 1.1),
-                0.42,
-                4.2,
+                xyz(pos, floor + 1.1),
+                if self.extracting() { 0.28 } else { 0.42 },
+                if self.extracting() { 0.92 } else { 4.2 },
                 0x64ffbd,
                 BurstKind::Starburst,
             );
-            self.spawn_hit_sparks(xyz(pos, ground(pos) + 1.0), 0xffe066, 8);
+            self.spawn_hit_sparks(
+                xyz(pos, floor + 1.0),
+                0xffe066,
+                if self.extracting() { 3 } else { 8 },
+            );
             true
         } else {
             false
@@ -3248,6 +3912,14 @@ impl Raid {
         let base_fov = if first_person { 1.17f32 } else { 0.98f32 };
         ((self.view_fov(first_person) * 0.5).tan() / (base_fov * 0.5).tan()).clamp(0.16, 1.0)
     }
+    pub(crate) fn aim_available(&self) -> bool {
+        !self.blade_active()
+            && !(self.extracting()
+                && (self.magazine.reloading() || self.bolt_unscoped() || self.mantle.is_some()))
+            && !self.player_in_vehicle
+            && !self.finished()
+            && self.time >= 1.25
+    }
     pub(crate) fn ads_move_scale(&self) -> f32 {
         let target = self
             .equipped_firearm
@@ -3276,7 +3948,8 @@ impl Raid {
             let settle = if self.recoil_recover < 0.00005 {
                 self.recoil_recover
             } else {
-                self.recoil_recover * (1. - (-4.5 * dt).exp())
+                self.recoil_recover
+                    * (1. - (if self.cycling_bolt() { -10.0 } else { -4.5 } * dt).exp())
             };
             self.pending_pitch_kick += settle;
             self.recoil_recover -= settle;
@@ -3311,6 +3984,9 @@ impl Raid {
         )
     }
     pub(crate) fn carry_grips(&self) -> Option<[Vec3; 2]> {
+        if let Some(grips) = vfx::blade_grips(self) {
+            return Some(grips);
+        }
         let pose = vfx::compute_weapon_pose(self, self.equipped_firearm?, false, None);
         // Wrap the support palm around the rear of the handguard.
         let support = pose.grip_l + pose.rot * vec3(-0.022, -0.024, 0.062);
@@ -3350,6 +4026,10 @@ impl Raid {
                 break;
             }
             t += step;
+        }
+        if let Some(hit) = self.hall_hit(ray_o, best_p) {
+            best_t = hit.distance(ray_o);
+            best_p = hit;
         }
         if let Some(hit) = targets.first_hit(ray_o + ray_d * start_t, ray_o + ray_d * best_t) {
             best_t = hit.distance(ray_o);
@@ -3458,7 +4138,12 @@ impl Raid {
     pub(crate) fn equipped_firearm_info(&self) -> Option<FirearmKind> {
         self.equipped_firearm
     }
+
     fn handle_empty_firearm(&mut self, empty_kind: FirearmKind) {
+        if self.extracting() {
+            self.select_sortie_weapon(None, true);
+            return;
+        }
         let next = FirearmKind::ALL
             .into_iter()
             .find(|&k| k != empty_kind && self.unlocked[k.index()] && self.ammo[k.index()] > 0);
@@ -3982,21 +4667,28 @@ impl Raid {
         // Step Mini Milk-Frogs with anti-crowding Boids separation, melee slot limits, and elite pounce.
         let mut mini_player_dmg = 0.;
         let mut mini_bldg_hits: Vec<(usize, f32)> = Vec::new();
-        if let Some(grid) = &self.mini_walls {
-            // Also validate pre-existing actors on the first live frame.
-            self.mini_frogs.retain_mut(|f| {
-                let Some(pos) = grid.spawn(f.pos, f.elite) else {
-                    return false;
-                };
-                f.pos = pos;
-                true
-            });
-        }
+        let grid_for = |p| {
+            self.sortie
+                .as_ref()
+                .and_then(|s| s.indoor_grid(p))
+                .or(self.mini_walls.as_ref())
+        };
+        // Also validate pre-existing actors on the first live frame.
+        self.mini_frogs.retain_mut(|f| {
+            let Some(grid) = grid_for(f.pos) else {
+                return true;
+            };
+            let Some(pos) = grid.spawn(f.pos, f.elite) else {
+                return false;
+            };
+            f.pos = pos;
+            true
+        });
         // Keep routes bound to stable IDs across swap_remove. Avoid per-frame
         // snapshots and sorting allocations for a bounded wave.
         self.mini_routes
             .retain(|(id, _)| self.mini_frogs.iter().any(|f| f.id == *id));
-        let mut positions = [Vec2::ZERO; MAX_MINIS];
+        let mut positions = [Vec2::ZERO; extraction::ACTOR_CAP];
         let mut nearest = [(f32::INFINITY, usize::MAX); 2];
         for (i, f) in self.mini_frogs.iter().enumerate() {
             positions[i] = f.pos;
@@ -4016,6 +4708,15 @@ impl Raid {
             f.attack_cd = (f.attack_cd - dt).max(0.);
             let to_p = self.player - f.pos;
             let dist = to_p.length();
+            let grid = grid_for(f.pos);
+            if self.sortie.as_ref().is_some_and(|s| {
+                s.indoor_grid(self.player).is_some() != s.indoor_grid(f.pos).is_some()
+                    || dist > extraction::alert_radius(f) && f.hp >= f.max_hp
+            }) {
+                f.hop_phase += dt * 2.6;
+                f.y = 0.12 * f.hop_phase.sin().abs();
+                continue;
+            }
             let dir_to_p = to_p.try_normalize().unwrap_or(Vec2::Y);
             // Pairwise separation using squared distance (fast even with max swarm).
             let mut sep = Vec2::ZERO;
@@ -4039,18 +4740,20 @@ impl Raid {
                 if elite_pounce { 13.0 } else { 8.0 }
             } else {
                 6.2
-            } * if rate > 0. { 1. } else { 0.35 };
-            let approach = if dist <= 1.36
-                && self
-                    .mini_walls
-                    .as_ref()
-                    .is_some_and(|grid| !grid.can_hit(f.pos, self.player))
-            {
-                0.
+            } * if self.sortie.is_some() {
+                0.68
+            } else if rate > 0. {
+                1.
             } else {
-                1.36
+                0.35
             };
-            let waypoint = self.mini_walls.as_ref().and_then(|grid| {
+            let approach =
+                if dist <= 1.36 && grid.is_some_and(|grid| !grid.can_hit(f.pos, self.player)) {
+                    0.
+                } else {
+                    1.36
+                };
+            let waypoint = grid.and_then(|grid| {
                 let slot = self
                     .mini_routes
                     .iter()
@@ -4087,7 +4790,7 @@ impl Raid {
                 } else {
                     base_spd * dt
                 };
-                let desired_dir = if let Some(grid) = &self.mini_walls {
+                let desired_dir = if let Some(grid) = grid {
                     let old = f.pos;
                     f.pos = grid.advance(f, desired_dir * step_len);
                     (f.pos - old).try_normalize().unwrap_or(desired_dir)
@@ -4120,14 +4823,11 @@ impl Raid {
             if f.attack_cd <= 0.
                 && f.pos.distance_squared(self.player) < 1.72_f32.powi(2)
                 && player_overlaps_height(self.player_h, self.player_eye_h, f.vertical_span())
-                && self
-                    .mini_walls
-                    .as_ref()
-                    .is_none_or(|grid| grid.can_hit(f.pos, self.player))
+                && grid.is_none_or(|grid| grid.can_hit(f.pos, self.player))
             {
                 f.attack_cd = if f.elite { 2.2 } else { 2.8 };
                 mini_player_dmg += if f.elite { 1.8 } else { 1.0 };
-            } else if f.attack_cd <= 0. && rate > 0. {
+            } else if self.sortie.is_none() && f.attack_cd <= 0. && rate > 0. {
                 for b in &self.buildings {
                     if !b.broken && f.pos.distance(building_anchor(b.id)) < b.radius.max(12.) * 0.9
                     {
@@ -4139,7 +4839,11 @@ impl Raid {
             }
         }
         if mini_player_dmg > 0. {
-            self.hurt_typed(mini_player_dmg, DamageType::Physical, "小奶蛙");
+            self.hurt_typed(
+                mini_player_dmg * if self.extracting() { 16. } else { 1. },
+                DamageType::Physical,
+                "小奶蛙",
+            );
         }
         for (bid, dmg) in mini_bldg_hits {
             self.frog_damage_building(bid, dmg);
@@ -4340,10 +5044,15 @@ impl Raid {
         }
         self.ammo[idx] = self.ammo[idx].saturating_sub(1);
         #[cfg(target_arch = "wasm32")]
-        if controls::touch_screen() {
+        let mobile = controls::touch_screen();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mobile = false;
+        if self.extracting() || mobile {
             self.magazine.spent(kind);
         }
-        self.firearm_cd = kind.interval();
+        let model = self.gun_id(kind);
+        let profile = model.map(|id| crate::armory::GUNS[id]);
+        self.firearm_cd = profile.map_or_else(|| kind.interval(), |g| g.interval);
         self.muzzle_flash = match kind {
             FirearmKind::Minigun | FirearmKind::Smg => 0.06,
             FirearmKind::Flamethrower => 0.08,
@@ -4353,7 +5062,15 @@ impl Raid {
         let ads_k = ease(self.ads);
         let ir_k = ease(self.ir_blend);
         let zoom_damp = (1.0 / self.ir_zoom.max(1.0)).clamp(0.22, 1.0);
-        let kick = kind.recoil_kick();
+        let kick = match model {
+            Some(0..=7) => 0.065,
+            Some(8 | 9) => 0.154,
+            Some(17..=20) => 0.158,
+            Some(21..=22) => 0.083,
+            Some(23..=29) => 0.094,
+            Some(32..=33) => 0.122,
+            _ => kind.recoil_kick(),
+        };
         self.recoil_z = (self.recoil_z + kick * (0.58 - 0.24 * ads_k)).min(0.11);
         self.recoil_pitch = (self.recoil_pitch + kick * (0.62 - 0.44 * ads_k)).min(0.14);
         self.recoil_roll = (self.recoil_roll
@@ -4362,7 +5079,13 @@ impl Raid {
         // Keep optical ADS & IR scopes steady instead of violently whipping the camera pitch.
         let opt_damp = (1.0 - 0.78 * ads_k) * (1.0 - (1.0 - zoom_damp) * 0.75 * ir_k);
         // Only apply what the recovery can unwind, even during sustained fire.
-        let cam_kick = (kick * 0.17 * opt_damp).min((0.115 - self.recoil_recover).max(0.));
+        let sniper = matches!(model, Some(30 | 31));
+        let impulse = if sniper {
+            0.054 - 0.041 * ads_k
+        } else {
+            kick * 0.17 * opt_damp
+        };
+        let cam_kick = impulse.min((0.115 - self.recoil_recover).max(0.));
         self.pending_pitch_kick -= cam_kick;
         self.recoil_recover += cam_kick;
         if kind == FirearmKind::Shotgun {
@@ -4370,6 +5093,9 @@ impl Raid {
         }
         self.start_cast(traversal::CastKind::Fire, 0.22, kind.color());
         self.shot_sound = Some(kind);
+        if sniper {
+            self.begin_bolt();
+        }
         let (ray_o, ray_d) = self.aim_ray();
         let (world_aim, world_t) = self.resolve_aim_point(ray_o, ray_d);
         let chest = xyz(self.player, self.shoulder_height() - 0.08);
@@ -4412,7 +5138,28 @@ impl Raid {
             FirearmKind::RocketLauncher => (1, 0.004, 58., 2.5),
             FirearmKind::Flamethrower => (2, 0.11, 27., 0.62),
         };
-        let spread = base_spread * (1.0 + (kind.ads_spread_mult() - 1.0) * ads_k);
+        let (pellets, base_spread, spd, life) = if let Some(g) = profile {
+            let (spd, life) = match model {
+                Some(34) => (80., 0.085),
+                Some(17..=20) => (108., 0.55),
+                Some(21..=29) => (154., 1.15),
+                _ => (spd, life),
+            };
+            (g.pellets, g.spread, spd, life)
+        } else {
+            (pellets, base_spread, spd, life)
+        };
+        let spread = base_spread
+            * (1.0 + (kind.ads_spread_mult() - 1.0) * ads_k)
+            * if self.extracting() {
+                if self.player_airborne {
+                    2.3
+                } else {
+                    0.36 + 0.82 * (self.speed / 5.).min(1.)
+                }
+            } else {
+                1.
+            };
         for _ in 0..pellets {
             let jitter = vec3(
                 self.rand_signed() * spread,
@@ -4429,7 +5176,7 @@ impl Raid {
                 life,
             });
         }
-        if self.ammo[idx] == 0 {
+        if self.ammo[idx] == 0 && !sniper {
             self.handle_empty_firearm(kind);
         }
     }
@@ -4461,7 +5208,7 @@ impl Raid {
             .take(CAMPUS_BUILDING_COUNT)
             .skip(6)
         {
-            if b.broken {
+            if b.broken || (i == 6 && self.hall_volume(p)) {
                 continue;
             }
             let gy = ground(b.center);
@@ -4528,6 +5275,13 @@ impl Raid {
     }
 
     fn impact_audio(&mut self, kind: FirearmKind, surface: ImpactSound) {
+        if self.extracting()
+            && kind == FirearmKind::SniperRifle
+            && self.hit_sfx == 0
+            && matches!(surface, ImpactSound::Masonry | ImpactSound::Dirt)
+        {
+            self.hit_sfx = 6;
+        }
         self.impact_sound = self.impact_sound.max(Some(if kind.is_explosive() {
             ImpactSound::Blast
         } else {
@@ -4536,7 +5290,9 @@ impl Raid {
     }
 
     fn step_firearms(&mut self, dt: f32, cap: usize) {
-        self.resupply(dt, 1.);
+        if !self.extracting() {
+            self.resupply(dt, 1.);
+        }
         // One-time campus supply crate collection (never respawns once taken; works on foot or mounted).
         let mut collected: Vec<(FirearmKind, Vec2)> = Vec::new();
         let mut full_notice = false;
@@ -4594,8 +5350,24 @@ impl Raid {
             Ground(Vec3, FirearmKind),
         }
         let mut hits: Vec<HitEvent> = Vec::new();
+        // Save the exact collision point before the projectile disappears.
+        let mut stopped = Vec::new();
+        let solo = self.extracting();
+        let mut stop = |pr: &FirearmProj, ev: HitEvent| {
+            if solo && pr.kind == FirearmKind::SniperRifle {
+                let p = match &ev {
+                    HitEvent::Frog(p, _)
+                    | HitEvent::Mini(_, p, _)
+                    | HitEvent::Student(_, p, _)
+                    | HitEvent::Building(_, p, _)
+                    | HitEvent::Ground(p, _) => *p,
+                };
+                stopped.push(extraction::Wake::from_shot(pr, p));
+            }
+            hits.push(ev);
+        };
         let targets = naiwa::Targets::new(self);
-        let minis: [Option<_>; MAX_MINIS] = std::array::from_fn(|i| {
+        let minis: [Option<_>; extraction::ACTOR_CAP] = std::array::from_fn(|i| {
             self.mini_frogs
                 .get(i)
                 .map(|mf| (mf.id, little::Hop::new(mf)))
@@ -4647,30 +5419,34 @@ impl Raid {
             if let Some(q) = targets.first_hit(prev, pr.pos) {
                 offer(q, HitEvent::Frog(q, pr.kind));
             }
+            if let Some(q) = self.hall_hit(prev, pr.pos) {
+                offer(q, HitEvent::Building(6, q, pr.kind));
+            }
             if let Some((_, ev)) = best {
-                hits.push(ev);
+                stop(pr, ev);
                 return false;
             }
             // 4. Check all 14 Nanhu Campus building zones (Boxue + 8 landmarks).
             let mid = prev.lerp(pr.pos, 0.5);
             let mid_bid = self.hit_building_at(mid);
             if let Some(bid) = mid_bid.or_else(|| self.hit_building_at(pr.pos)) {
-                hits.push(HitEvent::Building(
-                    bid,
-                    if mid_bid.is_some() { mid } else { pr.pos },
-                    pr.kind,
-                ));
+                stop(
+                    pr,
+                    HitEvent::Building(bid, if mid_bid.is_some() { mid } else { pr.pos }, pr.kind),
+                );
                 return false;
             }
             // 5. Check ground impact.
             if pr.pos.y <= ground(pr.pos.xz()) + 0.12 {
-                hits.push(HitEvent::Ground(pr.pos, pr.kind));
+                stop(pr, HitEvent::Ground(pr.pos, pr.kind));
                 return false;
             }
             true
         });
         self.firearm_projs = projs;
-
+        for wake in stopped {
+            self.stop_wake(wake);
+        }
         for ev in hits {
             match ev {
                 HitEvent::Mini(_, _, k) | HitEvent::Student(_, _, k) | HitEvent::Frog(_, k) => {
@@ -4687,15 +5463,33 @@ impl Raid {
                         continue;
                     };
                     self.hitmarker_timer = self.hitmarker_timer.max(0.14);
+                    if self.extracting() {
+                        self.hitmarker_crit = false;
+                    }
                     let elite = self.mini_frogs.get(idx).is_some_and(|m| m.elite);
-                    let killed = self.damage_mini_frog(idx, kind.boss_damage() * 1.4);
+                    let damage = self.gun_id(kind).map_or_else(
+                        || kind.boss_damage() * 1.4,
+                        |id| crate::armory::GUNS[id].damage,
+                    );
+                    let killed = self.damage_mini_frog(idx, damage);
+                    if self.hit_sfx == 6 {
+                        self.hit_sfx = 0;
+                    }
+                    if self.extracting() && kind == FirearmKind::SniperRifle {
+                        self.sniper_hit(at, killed);
+                        self.hit_sfx = self.hit_sfx.max(crate::music::sniper_hit_sfx(killed));
+                    }
                     if killed && elite {
-                        self.hit_sfx = 3;
+                        self.hit_sfx = self.hit_sfx.max(3);
                         self.hitstop = self.hitstop.max(0.032);
                     } else {
                         self.hit_sfx = self.hit_sfx.max(if killed { 2 } else { 1 });
                     }
-                    self.push_burst(at, 0.25, 3.2, kind.color(), BurstKind::Starburst);
+                    if self.extracting() && kind == FirearmKind::SniperRifle {
+                        self.push_burst(at, 0.14, 0.36, 0xffd493, BurstKind::Starburst);
+                    } else {
+                        self.push_burst(at, 0.25, 3.2, kind.color(), BurstKind::Starburst);
+                    }
                 }
                 HitEvent::Student(id, at, kind) => {
                     let Some(idx) = self.assimilated_students.iter().position(|st| st.id == id)
@@ -4772,6 +5566,10 @@ impl Raid {
                     }
                 }
                 HitEvent::Building(sid, at, kind) => {
+                    if self.extracting() {
+                        self.spawn_hit_sparks(at, 0xb9d4e3, 3);
+                        continue;
+                    }
                     self.hitmarker_timer = self.hitmarker_timer.max(0.12);
                     let explosive = kind.is_explosive();
                     self.damage_building(sid, kind.building_damage(), true);
@@ -5017,13 +5815,23 @@ impl Raid {
             self.clear_ads();
         }
         // Smooth ADS, IR thermal blend (active right after Frog lands at 1.25s), recoil, equip, pump, and hitmarker.
-        let want_ads = (self.ads_toggled || input.ads)
-            && !self.player_in_vehicle
-            && !self.finished()
-            && self.time >= 1.25;
+        let want_ads = (self.ads_toggled || input.ads) && self.aim_available();
         self.ads_held = want_ads;
         let ads_target = if self.ads_held { 1.0 } else { 0.0 };
-        let ads_rate = self.equipped_firearm.map_or(8.0, FirearmKind::ads_speed);
+        let ads_rate = if self.bolt_unscoped() {
+            19.
+        } else if self.extracting() {
+            // Quick sight release. Heavier optics take longer to shoulder.
+            match self.equipped_firearm.and_then(|k| self.gun_id(k)) {
+                _ if !want_ads => 21.,
+                Some(0..=9) => 17.,
+                Some(10..=16) => 15.5,
+                Some(21..=22 | 30..=33) => 10.8,
+                _ => 13.,
+            }
+        } else {
+            self.equipped_firearm.map_or(8.0, FirearmKind::ads_speed)
+        };
         self.ads += (ads_target - self.ads) * (1. - (-dt * ads_rate).exp());
         if (self.ads - ads_target).abs() < 0.002 {
             self.ads = ads_target;
@@ -5077,6 +5885,10 @@ impl Raid {
         }
         let before = self.time;
         self.time += dt;
+        if self.extracting() {
+            self.step_sortie(dt, input, cap);
+            return;
+        }
         if before < 1.25 && self.time >= 1.25 {
             self.sound = 1.;
             self.impact = 1.65;

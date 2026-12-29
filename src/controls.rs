@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn nanhu_mode(mode: i32);
     fn nanhu_resume();
     fn nanhu_event(active: i32);
+    pub(crate) safe fn nanhu_workshop_guide(open: i32);
     pub(crate) safe fn nanhu_touch(state: i32) -> i32;
 }
 // Negative states distinguish the title (-1), submenus (-2), guide (-5) and a read-only
@@ -97,6 +98,14 @@ impl Look {
     #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
     fn sample(&mut self) -> Vec2 {
         -mouse_delta_position() * pt(screen_width(), screen_height()) * 0.5
+    }
+    fn direct(&mut self, raw: Vec2, dt: f32) -> Vec2 {
+        self.smooth = Vec2::ZERO;
+        if raw.is_finite() && dt > 0. && dt <= 0.15 && raw.length_squared() <= 800. * 800. {
+            raw
+        } else {
+            Vec2::ZERO
+        }
     }
     fn filter(&mut self, raw: Vec2, dt: f32) -> Vec2 {
         // Mouse deltas are distances, not rates. Never discard a real flick
@@ -233,7 +242,9 @@ impl Controls {
         if self.dragging() {
             self.attack_pressed()
         } else {
-            !self.block_held_fire && is_mouse_button_down(MouseButton::Left)
+            !self.block_held_fire
+                && (is_mouse_button_down(MouseButton::Left)
+                    || is_mouse_button_pressed(MouseButton::Left))
         }
     }
     pub fn attack_pressed(&self) -> bool {
@@ -331,6 +342,9 @@ impl Controls {
         let esc = is_key_pressed(KeyCode::Escape);
         let m = is_key_pressed(KeyCode::M);
         if !active {
+            if self.mode == Mode::Journal {
+                g.journal.workshop.close_guide();
+            }
             self.paused_for_focus = true;
             self.mode = Mode::Paused;
         } else {
@@ -340,7 +354,15 @@ impl Controls {
                     self.mode = tutor::input(page, click).map_or(Mode::Playing, Mode::Lesson);
                 }
                 Mode::Journal => {
-                    if esc || is_key_pressed(KeyCode::F2) || g.journal_input(click) {
+                    let back = esc || is_key_pressed(KeyCode::F2);
+                    if !(back && g.journal.workshop.close_guide())
+                        && (back || g.journal_input(click))
+                    {
+                        self.mode = Mode::Playing;
+                    }
+                }
+                Mode::Map if g.raid.extracting() => {
+                    if m || esc {
                         self.mode = Mode::Playing;
                     }
                 }
@@ -394,7 +416,11 @@ impl Controls {
                     }
                 }
                 Mode::Playing => {
-                    if !(esc
+                    if m && g.raid.extracting() && !g.raid.finished() && !g.raid.dropping() {
+                        self.mode = Mode::Map;
+                        *hide = false;
+                    } else if !(esc
+                        || g.raid.extracting()
                         || g.event_active()
                         || g.wildlife.watching
                         || g.mode == PlayMode::Invasion && g.raid.finished())
@@ -419,7 +445,14 @@ impl Controls {
                         self.mode = Mode::Paused;
                     } else {
                         if is_key_pressed(KeyCode::H) {
-                            *hide = !*hide;
+                            if g.raid.extracting() {
+                                g.raid.use_med();
+                            } else {
+                                *hide = !*hide;
+                            }
+                        }
+                        if g.raid.extracting() && is_key_pressed(KeyCode::F) {
+                            g.raid.inspect_gun();
                         }
                         let size = pt(screen_width(), screen_height());
                         if size != self.size {
@@ -478,7 +511,11 @@ impl Controls {
                             self.settling -= 1;
                             self.mouse = Vec2::ZERO;
                         } else {
-                            self.mouse = self.look.filter(raw, get_frame_time()) * self.sensitivity;
+                            self.mouse = if g.raid.extracting() {
+                                self.look.direct(raw, get_frame_time())
+                            } else {
+                                self.look.filter(raw, get_frame_time())
+                            } * self.sensitivity;
                         }
                         if self.dragging() {
                             let cursor = Vec2::from(mouse_position());
@@ -519,5 +556,16 @@ impl Controls {
         if self.mode != prev && !matches!((prev, self.mode), (Mode::Lesson(_), Mode::Lesson(_))) {
             self.apply();
         }
+    }
+}
+
+#[test]
+fn direct_mouse_stops_on_the_same_frame() {
+    let mut l = Look::default();
+    for dt in [1. / 30., 1. / 60., 1. / 144.] {
+        let delta = pt(260., -110.);
+        assert_eq!(l.direct(delta, dt), delta);
+        assert_eq!(l.direct(Vec2::ZERO, dt), Vec2::ZERO);
+        assert_eq!(l.direct(delta * 4., dt), Vec2::ZERO);
     }
 }
