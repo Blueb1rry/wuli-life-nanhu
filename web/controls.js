@@ -710,13 +710,16 @@
         mode = value;
         touch?.mode(value);
         if (mode === 0 || mode === 5) pauseSong();
-        screen.dataset.mode = ['paused','playing','map','map','journal','menu','lesson'][mode];
+        screen.dataset.mode = ['paused','playing','map','map','journal','menu','lesson','planning'][mode];
         reset();
         // Focusing an inactive frame here steals focus and re-enters WASM
         // through its window focus callback while the game is borrowing it.
         if (mode === 5 && active() && !screen.closest?.("[inert]")) screen.focus({preventScroll:true});
         if (mode !== 1) leave();
         else {
+          // Rust confirms the end of construction after the descent. Enter
+          // and digit keys alone may still belong to the card picker.
+          if (prev === 7 && resumeLock && active()) request();
           // A map can close between browser gestures. Never fight the user's Esc.
           if (prev >= 2 && !locked() && !pending) drag = true;
           updateCursor();

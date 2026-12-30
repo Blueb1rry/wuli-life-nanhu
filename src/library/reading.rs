@@ -4,6 +4,10 @@ use super::*;
 
 const MAPLE: u32 = 0xe8bb83;
 const STEEL: u32 = 0xa1b3c1;
+pub(super) fn zone(x: f32) -> u32 {
+    if x < 0. { 0xa55744 } else { 0x30776e }
+}
+
 const SPINES: [u32; 14] = [
     0xeee7d4, 0xd4dccc, 0x6b95b6, 0xb8543e, 0x527577, 0xe6d5b4, 0xd1b769, 0x40618a, 0xbdd2de,
     0xf6f0dd, 0x867e91, 0x9d4737, 0xd49963, 0x364a60,
@@ -70,6 +74,13 @@ fn books(s: &mut Scene, a: Vec3, b: Vec3, count: usize, rng: &mut light::Seed) {
 
 pub(super) fn stack(s: &mut Scene, x: f32, z: f32, rng: &mut light::Seed) {
     s.cube(x, 1.065, z, 5.26, 2.07, 0.54, 0x374454);
+    // Match the wing marker over each shelf with its end card. The thin
+    // pelmet sits within the existing posts and carries no new collision.
+    for side in [-1., 1.] {
+        let top = |u, h| vec3(x + u, h, z + side * 0.368);
+        panel(s, top(-2.36, 2.04), top(2.36, 2.04), 0.085, zone(x));
+        panel(s, top(-2.36, 2.023), top(2.36, 2.023), 0.017, BRASS);
+    }
     for row in 0..=5 {
         let y = 0.132 + row as f32 * 0.39;
         s.floor(x, z, 5.3, 0.72, y, STEEL);
@@ -101,12 +112,12 @@ pub(super) fn stack(s: &mut Scene, x: f32, z: f32, rng: &mut light::Seed) {
             16,
         );
         s.oval(axis.x, 2.12, z, 0.378, 0.378, STEEL);
-        // Green section card and white shelf index on the curved end cap.
+        // Section card and white shelf index on the curved end cap.
         let p = axis + vec3(end * 0.385, 1.45, 0.);
         let d = Vec3::Z * 0.205;
         panel(s, p - d, p + d, 0.32, 0xede9d8);
         let q = p + vec3(end * 0.005, 0.18, 0.);
-        panel(s, q - d, q + d, 0.14, 0x299971);
+        panel(s, q - d, q + d, 0.14, zone(x));
         for (dy, width) in [(0.089, 0.145), (0.045, 0.102)] {
             let a = p + vec3(end * 0.006, dy, 0.);
             panel(s, a - Vec3::Z * width, a + Vec3::Z * width, 0.018, FRAME);
@@ -181,6 +192,55 @@ pub(super) fn table(s: &mut Scene, x: f32, z: f32, side: f32) {
         let b = a + vec3(k * 0.177, 0.019, 0.);
         let d = Vec3::Z * 0.237;
         s.face([a, b, b + d, a + d], c(0xfff5dc));
+        for line in 0..6 {
+            let pen = a + Vec3::Y * 0.002 + Vec3::Z * (0.046 + line as f32 * 0.025);
+            let stroke = b - a;
+            let u = pen + stroke * 0.14;
+            let v = pen + stroke * if line == 5 { 0.56 } else { 0.87 };
+            let width = Vec3::Z * 0.006;
+            s.face([u, v, v + width, u + width], c(0x746b5a));
+        }
+    }
+    if (z.abs() - 21.).abs() < 0.1 || (x.abs() > 30. && z.abs() < 12.) {
+        laptop(s, x - side * 1.47, z, side);
+    }
+}
+
+fn laptop(s: &mut Scene, x: f32, z: f32, k: f32) {
+    // Flat keys and screen details stay inside the table footprint.
+    let hinge = z + k * 0.13;
+    s.floor(x, hinge + k * 0.135, 0.42, 0.27, 0.804, 0x8a9599);
+    for j in 0..5 {
+        s.floor(
+            x,
+            hinge + k * (0.031 + j as f32 * 0.031),
+            0.38,
+            0.022,
+            0.808,
+            FRAME,
+        );
+    }
+    s.floor(x, hinge + k * 0.216, 0.136, 0.073, 0.808, 0x596876);
+    s.cube(x, 0.931, hinge, 0.42, 0.254, 0.026, FRAME);
+    let at = |u, v, d| vec3(x + u, 0.931 + v, hinge + d * k);
+    panel(
+        s,
+        at(-0.195, -0.11, 0.015),
+        at(0.195, -0.11, 0.015),
+        0.22,
+        0xc8dee2,
+    );
+    panel(
+        s,
+        at(-0.195, 0.075, 0.017),
+        at(0.195, 0.075, 0.017),
+        0.035,
+        zone(x),
+    );
+    for j in 0..4 {
+        let v = 0.043 - j as f32 * 0.033;
+        let end = if j == 3 { 0.04 } else { 0.14 };
+        panel(s, at(-0.16, v, 0.017), at(end, v, 0.017), 0.008, FRAME);
     }
 }
 

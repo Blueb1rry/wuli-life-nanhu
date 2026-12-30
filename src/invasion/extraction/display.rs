@@ -276,7 +276,7 @@ impl Raid {
         let accent = if win { MINT } else { CORAL };
         let title = if let Some(d) = &run.defense {
             if win {
-                "守卫成功"
+                "本次守卫完成"
             } else if d.hp <= 0. {
                 "馆藏失守"
             } else {
@@ -429,6 +429,12 @@ impl Raid {
             self.sortie_result(&ui);
             return;
         }
+        if let Some(d) = &run.defense
+            && self.planning()
+        {
+            d.plan_hud(&ui, self.player, run.value);
+            return;
+        }
         let target = self.sortie_target();
         if self.ads < 0.35
             && let Some(cam) = cam
@@ -556,7 +562,7 @@ impl Raid {
             106.,
         );
         if let Some(kind) = self.equipped_firearm {
-            let (loaded, reserve) = self.magazine.counts(kind, self.ammo[kind.index()]);
+            let (loaded, reserve) = self.round_counts(kind);
             let x = l.w - 250.;
             ui.surface(x, bottom, 232., 83.);
             ui.line(
@@ -570,7 +576,7 @@ impl Raid {
             );
             let action = if self.magazine.reloading() {
                 "换弹中"
-            } else if loaded + reserve == 0 {
+            } else if loaded == 0 && reserve == 0 {
                 "找补给"
             } else {
                 "R 换弹"

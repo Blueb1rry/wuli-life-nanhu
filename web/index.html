@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="stylesheet" href="./touch.css?v=6">
+<link rel="stylesheet" href="./touch.css?v=7">
 <link rel="icon" href="data:,"><title>武理人生-南湖 · 武汉理工大学</title>
 <style>
 html,body,canvas{width:100%;height:100%;margin:0;overflow:hidden;background:#102336}
@@ -54,6 +54,7 @@ canvas[data-mode="playing"]+#message{inset:auto 0 31%;animation:hint-out 4s forw
 
 /* The playing HUD reserves the first 112 scaled pixels for the destination. */
 #glcanvas[data-mode="playing"]~#fps{top:max(calc(6px + var(--top)),min(30%,clamp(79px,17.8%,181px)));right:max(calc(7px + var(--right)),2%)}
+#glcanvas[data-mode="planning"]~#fps{top:32%}
 #graphics-lost:not([hidden]){position:fixed;inset:0;z-index:1000;overflow:auto;display:grid;justify-items:center;align-content:safe center;padding:20px;background:#102336;color:#fffcf1;text-align:center;font:16px/1.6 system-ui}
 #graphics-lost h2{margin:0;font-size:22px}
 #graphics-lost p{margin:10px 0 20px;color:#bfd9e3}
@@ -131,8 +132,6 @@ canvas[data-mode="playing"]+#message{inset:auto 0 31%;animation:hint-out 4s forw
       <button class="solo-only" data-code="Digit2">狙击</button>
       <button class="solo-only" data-code="Digit3">近战</button>
       <button class="solo-only" data-code="KeyF">检视</button>
-      <button class="defense-only" data-code="Digit4">门禁</button>
-      <button class="defense-only" data-code="Digit5">还书机</button>
       <button class="defense-only" data-code="Digit6">广播</button>
       <button data-code="Digit1">晶盾</button><button data-code="Digit2">冲锋</button>
       <button data-code="Digit3">潮汐</button><button data-code="Digit4">补给</button>
@@ -168,7 +167,8 @@ canvas[data-mode="playing"]+#message{inset:auto 0 31%;animation:hint-out 4s forw
     <div tabindex="0" role="group" aria-label="指南正文"><h2 id="guide-heading">触控指南</h2>
       <p>左手推摇杆移动，推到底加速。右手滑动画面转动视角，双指捏合调整远近。</p>
       <p>奶蛙入侵中，按住攻击并滑动可转向，点开镜切换视野。点换弹装填备用弹药，弹匣打空后自动换弹。</p>
-      <p>图书馆攻防中，点「装备」选择武器或检视，守卫时还可操作设施。按住下蹲可蹲行，向前移动并按住跳跃可翻越矮障碍。点急救使用急救包。</p>
+      <p>图书馆攻防中，点「装备」切枪或检视，点急救回血。按住下蹲可蹲行，前进时长按跳跃可翻越矮障碍。</p>
+      <p>守馆捡包可补弹。波间选卡后点地图布防或点底部快建。建好音响后，在「装备」里点广播震退来敌。</p>
       <p>点「更多」可换载具或进入全屏，点「下车」返回步行。</p>
       <p>竖屏时请将手机向左转。浏览器不支持锁定方向时，画面和按钮会一起横置。</p>
       <button id="dismiss" aria-label="知道了，关闭触控指南">知道了</button>
@@ -196,8 +196,8 @@ canvas[data-mode="playing"]+#message{inset:auto 0 31%;animation:hint-out 4s forw
   </form>
 </div>
 <script src="./mq_js_bundle.js?v=34"></script>
-<script src="./touch.js?v=3"></script>
+<script src="./touch.js?v=4"></script>
 <script src="./delivery.js?v=3"></script>
-<script src="./controls.js?v=delivery13"></script>
+<script src="./controls.js?v=delivery14"></script>
 </body>
 </html>

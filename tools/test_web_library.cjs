@@ -103,7 +103,7 @@ async function run(browser,origin,width,height) {
     }
     await tap('#skills');await shot('equipment');
     const tools=await page.locator('#spells button:visible').allTextContents();
-    assert.deepEqual(tools,portrait?['主武器','狙击','近战','检视']:['主武器','狙击','近战','检视','门禁','还书机','广播']);
+    assert.deepEqual(tools,portrait?['主武器','狙击','近战','检视']:['主武器','狙击','近战','检视','广播']);
     await tap('#spells .solo-only[data-code=Digit3]');
     await page.waitForFunction(()=>document.querySelector('#weapon span').textContent==='近战');
     // Releasing a hidden palette must not strand the inspection key.

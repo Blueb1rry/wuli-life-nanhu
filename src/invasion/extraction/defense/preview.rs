@@ -51,7 +51,76 @@ impl Game {
             r.mini_frogs.retain(|f| hall::inside(f.pos));
             d.visited = true;
         }
-        if idx == 12 {
+        if idx == 17 || idx == 18 {
+            self.p = pt(0., -129.);
+            self.h = floor(self.p);
+            self.yaw = 0.;
+            self.face = 0.;
+            self.head_pitch = 0.035;
+            r.mini_frogs.clear();
+            d.wave = 4;
+            d.begin();
+            d.spawn(16., &mut r.mini_frogs, &mut r.next_entity_id);
+            let captain = d
+                .runners
+                .iter_mut()
+                .find(|rr| rr.troop == Troop::Boss)
+                .unwrap();
+            let id = captain.id;
+            r.mini_frogs.retain(|f| f.id == id);
+            let f = &mut r.mini_frogs[0];
+            f.pos = self.p - pt(0.55, 4.2);
+            f.yaw = -0.15;
+            f.hop_phase = 0.95;
+            if idx == 18 {
+                captain.windup = 0.26;
+                captain.aim = self.p;
+            }
+        } else if idx >= 13 {
+            r.mini_frogs.clear();
+            d.visited = true;
+            d.wave = 9;
+            d.reward(123);
+            d.plan.choices = Some([3, 8, 6]);
+            d.pick(0);
+            d.plan.lift = 1.;
+            d.points = 38;
+            d.plan.timer = 0.;
+            for (kind, x, z) in [
+                (0, -22., -130.),
+                (2, -23., -118.),
+                (1, 24., -127.),
+                (4, 20., -116.),
+                (3, -32., -132.),
+                (9, 20., -140.),
+            ] {
+                d.place(kind, pt(x, z), PI);
+            }
+            d.plan.timer = 0.;
+            if idx == 13 {
+                d.plan.selected = Some(1);
+                d.plan.kind = 2;
+            }
+            if idx == 14 {
+                d.command(plan::Action::Focus(2));
+                d.plan.ghost = Some((center + pt(0., -28.), true));
+            }
+            if idx == 16 {
+                d.command(plan::Action::Focus(1));
+            }
+            if idx == 15 {
+                d.launch();
+                self.p = pt(-24., -110.);
+                self.h = floor(self.p);
+                self.yaw = 0.;
+                self.face = 0.;
+                self.head_pitch = 0.01;
+                for _ in 0..960 {
+                    r.advance_defense(1. / 60., None, 80);
+                    r.time += 1. / 60.;
+                }
+            }
+        } else if idx == 12 {
             // Show one mixed patrol at inspection distance, using live
             // poses, equipment and the same heal cycle as a normal wave.
             d.wave = 2;
@@ -81,17 +150,23 @@ impl Game {
             r.mini_frogs_defeated = 6;
             if idx == 2 {
                 r.defense_progress();
-                if let Some(time) = time {
-                    for frame in 0..(time * 60.).round() as u32 {
-                        r.advance_defense(1. / 60., (frame == 55).then_some(4), 80);
-                        r.time += 1. / 60.;
-                    }
+                let d = r.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+                d.plan.lift = 1.;
+                d.plan.choices = Some([3, 8, 6]);
+                if let Some(time) = time
+                    && time > 1.
+                {
+                    d.pick(2);
+                    d.quick(0);
                 }
             } else {
                 d.wave = 3;
                 d.begin();
                 s.value = 3000;
-                d.level = [1, 1, 1];
+                d.points = 24;
+                for n in 0..3 {
+                    d.quick(n);
+                }
                 let seconds = match idx {
                     3 => 1.85,
                     4 | 7 => 15.05,
@@ -117,11 +192,11 @@ impl Game {
                     s.bank = self.extraction_bank;
                     let d = s.defense.as_mut().unwrap();
                     d.hp = 38.;
-                    d.wave = WAVES;
+                    d.wave = 10;
                     d.pending = 0;
                     s.value = 5000;
                     r.mini_frogs.clear();
-                    r.defense_progress();
+                    r.finish_defense(true);
                 }
             }
         }

@@ -24,7 +24,7 @@ pub(in crate::invasion) fn floor(p: Vec2) -> f32 {
 }
 
 pub(super) struct Hall {
-    grid: Grid,
+    pub(super) grid: Grid,
     fixtures: Vec<(Vec3, Vec3)>,
     visited: bool,
 }

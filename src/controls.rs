@@ -181,6 +181,7 @@ enum Mode {
     Paused,
 }
 pub struct Controls {
+    planning: bool,
     mode: Mode,
     #[cfg(target_os = "windows")]
     focus: focus::Focus,
@@ -204,6 +205,7 @@ impl Controls {
         macroquad::miniquad::window::set_ime_enabled(false);
         let mut c = Self {
             mode: Mode::Paused,
+            planning: false,
             #[cfg(target_os = "windows")]
             focus: Default::default(),
             paused_for_focus: false,
@@ -282,14 +284,14 @@ impl Controls {
     pub(crate) fn resume(&mut self) {
         self.paused_for_focus = false;
         #[cfg(target_arch = "wasm32")]
-        unsafe {
-            nanhu_resume();
+        if !self.planning {
+            unsafe { nanhu_resume() };
         }
         self.mode = Mode::Playing;
         self.apply();
     }
     fn apply(&mut self) {
-        let grab = self.mode == Mode::Playing;
+        let grab = self.mode == Mode::Playing && !self.planning;
         #[cfg(target_arch = "wasm32")]
         let grab = grab && unsafe { nanhu_status() == 1 };
         #[cfg(not(target_arch = "wasm32"))]
@@ -308,6 +310,9 @@ impl Controls {
         unsafe {
             nanhu_mode(match self.mode {
                 Mode::Paused => 5,
+                // Map shortcuts restore pointer lock. Building uses those
+                // same numbers while the pointer must remain free.
+                Mode::Playing if self.planning => 7,
                 Mode::Playing => 1,
                 Mode::Map => 2,
                 Mode::Directory => 3,
@@ -416,7 +421,17 @@ impl Controls {
                     }
                 }
                 Mode::Playing => {
-                    if m && g.raid.extracting() && !g.raid.finished() && !g.raid.dropping() {
+                    if g.raid.planning() {
+                        *hide = false;
+                        if esc {
+                            self.mode = Mode::Paused;
+                        } else {
+                            g.raid.plan_input(get_frame_time().min(0.1));
+                            g.settle_bag();
+                        }
+                    } else if self.planning {
+                        // A paused run was replaced by another mission.
+                    } else if m && g.raid.extracting() && !g.raid.finished() && !g.raid.dropping() {
                         self.mode = Mode::Map;
                         *hide = false;
                     } else if !(esc
@@ -553,7 +568,11 @@ impl Controls {
             }
         }
         g.map = matches!(self.mode, Mode::Map | Mode::Directory);
-        if self.mode != prev && !matches!((prev, self.mode), (Mode::Lesson(_), Mode::Lesson(_))) {
+        let switched_plan = self.planning != g.raid.planning();
+        self.planning = g.raid.planning();
+        if switched_plan
+            || self.mode != prev && !matches!((prev, self.mode), (Mode::Lesson(_), Mode::Lesson(_)))
+        {
             self.apply();
         }
     }

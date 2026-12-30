@@ -293,6 +293,9 @@ pub(super) struct Targets {
 impl Targets {
     pub fn new(raid: &Raid) -> Self {
         let rig = raid.frog_rig();
+        Self::posed(&rig, raid.weak_spot_world())
+    }
+    pub(super) fn posed(rig: &FrogRig, core: Option<Vec3>) -> Self {
         let ball = |center: Vec3, r: f32| center.extend(r * rig.total_scale);
         let upper = |p: Vec3, r: f32| ball(rig.upper_point(p), r);
         let mut spheres = [Vec4::ZERO; 26];
@@ -307,7 +310,7 @@ impl Targets {
             .into_iter()
             .zip(spheres[5..25].as_chunks_mut::<10>().0)
         {
-            let arm = Arm::new(&rig, side);
+            let arm = Arm::new(rig, side);
             let (hip, knee, ankle) = rig.leg_joints(side);
             let lower = |p, r| ball(rig.lower_point(p), r);
             group.copy_from_slice(&[
@@ -323,7 +326,7 @@ impl Targets {
                 lower(ankle + vec3(side * 0.85, 0., 1.58), 1.22),
             ]);
         }
-        if let Some(core) = raid.weak_spot_world() {
+        if let Some(core) = core {
             spheres[25] = core.extend(1.62);
         }
         Self { spheres }

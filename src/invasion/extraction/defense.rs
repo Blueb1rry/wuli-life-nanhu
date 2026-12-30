@@ -4,8 +4,13 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview;
 
-pub(super) const WAVES: u8 = 5;
-const BREAK: f32 = 14.;
+mod art;
+mod assault;
+mod board;
+mod plan;
+mod works;
+use works::Tower;
+const BREAK: f32 = 1.;
 const TRAVEL: f32 = 0.42;
 const HEAL_INTERVAL: f32 = 2.5;
 const HEAL_RADIUS: f32 = 14.;
@@ -18,22 +23,21 @@ pub(crate) enum Troop {
     Scout,
     Heavy,
     Medic,
-}
-
-// Each rank spawns once on each approach. The last medic trails the armor.
-fn formation(wave: u8) -> &'static [Troop] {
-    use Troop::*;
-    match wave {
-        2 => &[Scout, Regular, Regular],
-        3 => &[Scout, Regular, Heavy, Medic],
-        4 => &[Scout, Scout, Regular, Heavy, Medic],
-        5 => &[Scout, Scout, Regular, Heavy, Heavy, Medic],
-        _ => &[],
-    }
+    Sniper,
+    Boss,
 }
 
 #[derive(Default)]
 struct Runner {
+    lane: usize,
+    slot: usize,
+    capture: f32,
+    aim: Vec2,
+    windup: f32,
+    recover: f32,
+    ranged: bool,
+    blocked: bool,
+    resolve: f32,
     id: u32,
     troop: Troop,
     step: usize,
@@ -44,24 +48,23 @@ struct Runner {
     heal_flash: f32,
 }
 
-#[derive(Default)]
-struct Post {
-    reload: f32,
-    flash: f32,
-    shot: Option<(u32, Vec2)>,
-}
 pub(super) struct Defense {
-    pub(super) wave: u8,
+    pub(super) wave: u32,
     pub(super) hp: f32,
     pub(super) break_time: f32,
-    pub(super) points: u8,
-    pub(super) level: [u8; 3],
+    pub(super) points: u32,
+    pub(super) plan: plan::Plan,
+    pub(super) towers: Vec<Tower>,
+    // Carry rounds beyond the shared u16 firearm counter only in this run.
+    extra: [u64; WEAPONS.len()],
+    bonuses: [u8; 9],
+    surge: Option<usize>,
     pub(super) cooldown: f32,
     pub(super) pending: usize,
     pub(super) visited: bool,
     clock: f32,
     runners: Vec<Runner>,
-    posts: [Post; 4],
+
     pulse: f32,
 }
 
@@ -69,14 +72,13 @@ pub(super) fn site(kind: usize, lane: usize) -> Vec2 {
     let side = if lane == 0 { -1. } else { 1. };
     match kind {
         0 => approach::front(lane) + pt(0., -1.),
-        1 => approach::front(lane) + pt(side * 3.5, 0.),
+        1 => approach::front(lane) + pt(side * 4., 0.),
         _ => library::CENTER + pt(4.2, -22.),
     }
 }
 
 impl Defense {
     pub(crate) fn troop(&self, id: u32) -> Troop {
-        // The original garrison has no route runners.
         self.runners
             .iter()
             .find(|r| r.id == id)
@@ -94,61 +96,51 @@ impl Defense {
             hp: 100.,
             break_time: 0.,
             points: 0,
-            level: [0; 3],
+            plan: Default::default(),
+            towers: Vec::new(),
+            extra: [0; WEAPONS.len()],
+            bonuses: [0; 9],
+            surge: None,
             cooldown: 0.,
             pending: 0,
             visited: false,
             clock: 0.,
             runners: Vec::with_capacity(12),
-            posts: Default::default(),
+
             pulse: 0.,
         }
     }
-    pub(super) fn draw(&self, s: &mut Scene, t: f32) {
+    pub(super) fn draw(&self, s: &mut Scene, t: f32, actors: &[MiniFrog], player: Vec2) {
         for b in barricades() {
             barricade_art::draw(s, b.p, b.radius, b.top);
         }
         fixtures::objective(s, approach::GOAL, self.hp / 100., t);
-        for (i, post) in self.posts.iter().enumerate() {
-            let kind = i / 2;
-            fixtures::tower(
+        for b in &self.towers {
+            art::draw(
                 s,
-                kind,
-                site(kind, i % 2),
-                self.level[kind],
-                post.flash / TRAVEL,
+                b.kind,
+                b.p,
+                b.level,
+                b.yaw,
+                b.flash / TRAVEL,
                 t,
-                post.shot.map(|(_, p)| p),
+                b.shot.map(|(_, p)| p),
             );
         }
-        fixtures::tower(
-            s,
-            2,
-            site(2, 0),
-            self.level[2],
-            self.pulse / TRAVEL,
-            t,
-            None,
-        );
+        self.warning(s, actors, player, t);
     }
-    fn reinforce(&mut self, slot: usize) -> &'static str {
-        if self.points == 0 {
-            return "本次建设点已用完";
-        }
-        if self.level[slot] >= 3 {
-            return "设施已满级";
-        }
-        self.points -= 1;
-        self.level[slot] += 1;
-        [
-            "广场双路门禁已加固",
-            "广场双路还书机已加固",
-            "大厅静音广播已加固",
-        ][slot]
+    pub(super) fn speaker(&self) -> u8 {
+        self.towers
+            .iter()
+            .filter(|b| b.kind == 3)
+            .map(|b| b.level)
+            .max()
+            .unwrap_or(0)
     }
     fn broadcast(&mut self, actors: &[MiniFrog]) -> &'static str {
-        if self.level[2] == 0 {
-            return "整备时按 6 安装静音广播";
+        let level = self.speaker();
+        if level == 0 {
+            return "建造广场舞音响后可用";
         }
         if self.cooldown > 0. {
             return "广播正在冷却";
@@ -156,7 +148,7 @@ impl Defense {
         let mut active = false;
         for runner in &mut self.runners {
             if actors.iter().any(|f| f.id == runner.id && f.pos.y > -160.) {
-                runner.recoil = 0.58 + 0.15 * self.level[2] as f32;
+                runner.recoil = 0.58 + 0.15 * level as f32;
                 runner.delay = 1.35;
                 active = true;
             }
@@ -165,200 +157,51 @@ impl Defense {
             return "等奶蛙进入广场再开广播";
         }
         self.pulse = TRAVEL;
-        self.cooldown = 21. - 3. * self.level[2] as f32;
+        for b in &mut self.towers {
+            if b.kind == 3 {
+                b.flash = TRAVEL;
+            }
+        }
+        self.cooldown = 21. - 3. * level as f32;
         "请保持安静 · 奶蛙已震退"
     }
-    fn begin(&mut self) {
-        self.wave += 1;
-        self.pending = 2 * formation(self.wave).len();
-        self.clock = 0.;
-        self.runners.clear();
-        self.posts = Default::default();
-        self.cooldown = 0.;
-        self.pulse = 0.;
-    }
-    fn spawn(&mut self, dt: f32, actors: &mut Vec<MiniFrog>, next: &mut u32) {
-        self.clock -= dt;
-        while self.pending > 0 && self.clock <= 0. {
-            let i = self.runners.len();
-            let troop = formation(self.wave)[i / 2];
-            let hp = match troop {
-                Troop::Regular => 54.,
-                Troop::Scout => 36.,
-                Troop::Heavy => 130.,
-                Troop::Medic => 48.,
-            } + 6. * (self.wave - 2) as f32;
-            actors.push(MiniFrog {
-                student: usize::MAX,
-                id: *next,
-                pos: approach::spawn(i % 2, i / 2),
-                y: 0.,
-                yaw: 0.,
-                hp,
-                max_hp: hp,
-                hop_phase: i as f32 * 1.7,
-                attack_cd: 0.8,
-                elite: troop == Troop::Heavy,
-                hit_flash: 0.,
-            });
-            self.runners.push(Runner {
-                id: *next,
-                troop,
-                heal_cd: HEAL_INTERVAL,
-                ..Default::default()
-            });
-            *next += 1;
-            self.pending -= 1;
-            self.clock += if i.is_multiple_of(2) { 0.46 } else { 1.10 };
-        }
-    }
-
-    // Two independent lanes. Resolve a book at the end of its visible
-    // flight and by entity id, even if another frog died in the meantime.
-    fn towers(&mut self, dt: f32, actors: &[MiniFrog]) -> [Option<(u32, f32)>; 2] {
-        let mut hits = [None; 2];
-        for (i, post) in self.posts.iter_mut().enumerate() {
-            let kind = i / 2;
-            let level = self.level[kind] as f32;
-            if level == 0. {
-                continue;
-            }
-            let p = site(kind, i % 2);
-            post.reload = (post.reload - dt).max(0.);
-            post.flash = (post.flash - dt).max(0.);
-            if let Some((id, pos)) = &mut post.shot {
-                if let Some(f) = actors.iter().find(|f| f.id == *id) {
-                    *pos = f.pos;
-                }
-                if post.flash <= 0. {
-                    hits[i % 2] = Some((*id, 18. + 8. * level));
-                    post.shot = None;
-                }
-            }
-            if post.reload > 0. {
-                continue;
-            }
-            if kind == 0 {
-                for frog in actors
-                    .iter()
-                    .filter(|a| a.pos.distance(p) < 11. + 2. * level)
-                {
-                    if let Some(r) = self.runners.iter_mut().find(|r| r.id == frog.id) {
-                        r.slow = 2.2 + 0.4 * level;
-                        post.reload = 3.;
-                        post.flash = TRAVEL;
-                    }
-                }
-            } else if let Some(frog) = actors
-                .iter()
-                .filter(|a| a.pos.distance(p) < 19. + 2. * level)
-                .max_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
-            {
-                post.reload = 1.46 - 0.23 * level;
-                post.flash = TRAVEL;
-                post.shot = Some((frog.id, frog.pos));
-            }
-        }
-        hits
-    }
-
-    fn march(
+    pub(super) fn resupply(
         &mut self,
-        dt: f32,
-        actors: &mut [MiniFrog],
-        player: Vec2,
-        feet: f32,
-        eye: f32,
-    ) -> f32 {
-        let mut damage = 0.;
-        // One medic per lane. Resolve both pulses after movement so swap_remove
-        // and spawn order have no effect on which teammates are in range.
-        let mut pulses = [None; 2];
-        for f in actors.iter_mut() {
-            let Some((i, r)) = self
-                .runners
-                .iter_mut()
-                .enumerate()
-                .find(|(_, r)| r.id == f.id)
-            else {
-                continue;
-            };
-            let speed = if f.pos.y < -166. {
-                13.5
-            } else {
-                6.2 + 0.45 * self.wave as f32
-            };
-            let (stride, breach) = match r.troop {
-                Troop::Regular => (1., 7.),
-                Troop::Scout => (1.16, 4.),
-                Troop::Heavy => (0.84, 16.),
-                Troop::Medic => (0.86, 4.),
-            };
-            let pace = if r.slow > 0. {
-                stride * (0.57 - 0.08 * self.level[0] as f32)
-            } else {
-                stride
-            };
-            let back = r.recoil.min(dt);
-            r.recoil -= back;
-            r.slow = (r.slow - dt).max(0.);
-            r.delay = (r.delay - dt).max(0.);
-            r.heal_flash = (r.heal_flash - dt / HEAL_FLASH).max(0.);
-            f.attack_cd = (f.attack_cd - dt).max(0.);
-            f.hit_flash = (f.hit_flash - dt).max(0.);
-            let old = f.pos;
-            let distance = if back > 0. {
-                -18. * back
-            } else {
-                speed * pace * dt
-            };
-            let reached = approach::advance(&mut f.pos, i % 2, i / 2, &mut r.step, distance);
-            let d = (f.pos - old) * distance.signum();
-            if d.length_squared() > 0.000001 {
-                let a = (-d.x).atan2(d.y) - f.yaw;
-                f.yaw += a.sin().atan2(a.cos()) * (1. - (-14. * dt).exp());
-            }
-            f.hop_phase += dt * if reached { 3.2 } else { 8.3 * pace };
-            f.y = f.hop_phase.sin().abs() * if reached { 0.14 } else { 0.46 };
-            if r.troop == Troop::Medic && back == 0. && f.hp > 0. {
-                r.heal_cd -= dt;
-                if r.heal_cd <= 0. {
-                    r.heal_cd += HEAL_INTERVAL;
-                    pulses[i % 2] = Some((f.id, f.pos));
-                }
-            }
-            if reached && r.delay <= 0. {
-                self.hp = (self.hp - breach).max(0.);
-                r.delay = 1.6;
-            }
-            if back == 0.
-                && f.attack_cd <= 0.
-                && f.pos.distance(player) < 1.82
-                && player_overlaps_height(feet, eye, f.vertical_span())
-            {
-                f.attack_cd = 1.6;
-                damage += if f.elite { 25. } else { 14. };
+        ammo: &mut [u16; FirearmKind::COUNT],
+        unlocked: &[bool; FirearmKind::COUNT],
+        magazine: &mut touch::Magazine,
+        rounds: [u16; 2],
+    ) {
+        for (i, k) in WEAPONS.into_iter().enumerate() {
+            if unlocked[k.index()] {
+                let total = &mut ammo[k.index()];
+                magazine.preserve_loaded(k, *total);
+                let added = rounds[i].min(u16::MAX - *total);
+                *total += added;
+                self.extra[i] = self.extra[i].saturating_add(u64::from(rounds[i] - added));
             }
         }
-        for (id, center) in pulses.into_iter().flatten() {
-            for f in actors.iter_mut() {
-                if f.id == id
-                    || f.hp <= 0.
-                    || f.hp >= f.max_hp
-                    || f.pos.distance_squared(center) > HEAL_RADIUS * HEAL_RADIUS
-                {
-                    continue;
-                }
-                f.hp = (f.hp + 10.).min(f.max_hp);
-                if let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) {
-                    r.heal_flash = 1.;
-                }
-            }
+    }
+
+    fn launch(&mut self) {
+        self.break_time = 0.;
+        self.plan.returning = false;
+        for tower in &mut self.towers {
+            tower.reset();
         }
-        damage
+        self.begin();
     }
 }
 
+impl Sortie {
+    pub(in crate::invasion) fn holding_attack(&self, id: u32) -> bool {
+        self.defense.as_ref().is_some_and(|d| {
+            d.runners
+                .iter()
+                .any(|r| r.id == id && (r.ranged || r.windup > 0. || r.recover > 0.))
+        })
+    }
+}
 impl Game {
     pub(crate) fn deploy_defense(&mut self, index: usize) {
         self.start_extraction_at(index);
@@ -372,42 +215,189 @@ impl Game {
 }
 
 impl Raid {
+    // The campus already ships two separately licensed meshes. One articulated
+    // leader can reuse the resident large rig without instancing a second swarm.
+    pub(in crate::invasion) fn leader(&self) -> Option<u32> {
+        let d = self.sortie.as_ref()?.defense.as_ref()?;
+        let id = d
+            .runners
+            .iter()
+            .find(|r| r.troop == Troop::Boss || (d.wave == 1 && r.ranged))?
+            .id;
+        self.mini_frogs.iter().any(|f| f.id == id).then_some(id)
+    }
+    pub(in crate::invasion) fn leader_rig(&self) -> Option<(u32, frog::FrogRig)> {
+        let id = self.leader()?;
+        let f = self.mini_frogs.iter().find(|f| f.id == id)?;
+        let r = self
+            .sortie
+            .as_ref()?
+            .defense
+            .as_ref()?
+            .runners
+            .iter()
+            .find(|r| r.id == id)?;
+        let mut rig = self.frog_rig();
+        let attack = r.windup > 0.;
+        let stride = if attack || r.ranged || r.recover > 0. || r.delay > 0. {
+            0.
+        } else {
+            1.
+        };
+        let phase = f.hop_phase;
+        let lift = if attack {
+            1. - r.windup / if r.ranged { 1.45 } else { 0.82 }
+        } else {
+            0.
+        };
+        let strike = (r.recover / 0.46).clamp(0., 1.);
+        let scale = if r.ranged { 1.76 } else { 2.12 } / 26.;
+        rig.pos = f.pos;
+        rig.yaw = f.yaw;
+        rig.total_scale = scale;
+        rig.bob = 0.29 * phase.sin().abs() * stride - 0.85 * lift;
+        let pivot = rig.scale_pivot();
+        rig.origin = pivot + Vec3::Y * ((f.floor() - pivot.y) / scale + rig.bob);
+        rig.walk_phase = phase;
+        rig.walk_weight = stride;
+        rig.squat = lift;
+        rig.body_pitch = 0.05 * stride - 0.19 * lift + 0.26 * strike;
+        rig.wobble = 0.056 * phase.sin() * stride;
+        rig.enraged = false;
+        rig.staggered = r.delay > 0.;
+        rig.laughing = attack && !r.ranged;
+        rig.blink = self.time % 4.3 < 0.10;
+        rig.beam_charge = attack && r.ranged;
+        rig.beam_fire = false;
+        rig.belly_clutch = false;
+        rig.laugh_shudder = (self.time * 24.).sin();
+        rig.hit_flash = f.hit_flash * 3.;
+        let arm = |side: f32| {
+            let swing = phase.sin() * stride * side;
+            let idle = vec3(6.55 * side, 10.4 + 0.6 * swing.abs(), 2.15 - 3.2 * swing);
+            let ready = if r.ranged {
+                vec3(3.36 * side, 18.65, 7.4)
+            } else {
+                vec3(8.4 * side, 20.5 + 3. * lift, 2.4)
+            };
+            if attack {
+                idle.lerp(ready, (lift * 3. + 0.12).min(1.))
+            } else {
+                idle.lerp(vec3(4.8 * side, 15.8, 8.3), strike)
+            }
+        };
+        rig.hand_l = arm(-1.);
+        rig.hand_r = arm(1.);
+        Some((id, rig))
+    }
+    pub(in crate::invasion) fn leader_target(&self) -> Option<(u32, naiwa::Targets)> {
+        self.leader_rig()
+            .map(|(id, rig)| (id, naiwa::Targets::posed(&rig, None)))
+    }
+    pub(in crate::invasion) fn round_counts(&self, kind: FirearmKind) -> (u16, u64) {
+        let (loaded, reserve) = self.magazine.counts(kind, self.ammo[kind.index()]);
+        let extra = self
+            .sortie
+            .as_ref()
+            .and_then(|s| s.defense.as_ref())
+            .and_then(|d| WEAPONS.iter().position(|k| *k == kind).map(|i| d.extra[i]))
+            .unwrap_or(0);
+        (loaded, extra.saturating_add(u64::from(reserve)))
+    }
+
+    // Transfer in batches, so shots still advance the ordinary weapon counter.
+    pub(super) fn feed_reserve(&mut self, kind: FirearmKind) {
+        let total = &mut self.ammo[kind.index()];
+        if *total <= u16::MAX / 2
+            && let Some(d) = self.sortie.as_mut().and_then(|s| s.defense.as_mut())
+            && let Some(i) = WEAPONS.iter().position(|&k| k == kind)
+            && d.extra[i] > 0
+        {
+            let transfer = d.extra[i].min(u64::from(u16::MAX - *total));
+            *total += transfer as u16;
+            d.extra[i] -= transfer;
+        }
+    }
+
     pub(crate) fn defending(&self) -> bool {
         self.sortie.as_ref().is_some_and(|s| s.defense.is_some())
     }
     pub(super) fn occupy_library(&mut self) {
-        for z in [-14., 0., 14.] {
-            self.try_sortie_spawn(library::CENTER + pt(0., z), false, false);
+        for (x, z) in [
+            (0., -14.),
+            (0., 0.),
+            (0., 14.),
+            (-5., -24.),
+            (5., -24.),
+            (-5., -7.),
+            (5., 7.),
+            (-4., 22.),
+            (4., -3.),
+        ] {
+            self.try_sortie_spawn(library::CENTER + pt(x, z), z == 7., false);
         }
         for (x, z) in [(0., -136.), (-8., -118.), (9., -112.)] {
             self.try_sortie_spawn(pt(x, z), false, false);
         }
+        let d = self.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+        for f in &self.mini_frogs {
+            let ranged = hall::inside(f.pos) && (f.pos.y - library::CENTER.y).abs() < 0.1;
+            d.runners.push(Runner {
+                id: f.id,
+                ranged,
+                troop: if ranged {
+                    Troop::Sniper
+                } else if f.elite {
+                    Troop::Heavy
+                } else {
+                    Troop::Regular
+                },
+                ..Default::default()
+            });
+        }
     }
     pub(super) fn advance_defense(&mut self, dt: f32, cast: Option<usize>, cap: usize) {
-        let s = self.sortie.as_mut().unwrap();
-        let d = s.defense.as_mut().unwrap();
-        if d.wave == 1 && d.break_time == 0. {
-            d.visited |= hall::inside(self.player) && (self.player_h - library::DECK).abs() < 2.;
-            self.step_minions(dt, 1., cap);
+        if self.planning() {
             return;
         }
-        if d.break_time > 0. {
-            let notice = cast
-                .filter(|v| (3..6).contains(v))
-                .map(|v| d.reinforce(v - 3));
-            d.break_time = (d.break_time - dt).max(0.);
-            if d.break_time <= 0. {
-                d.begin();
-                s.notify("博学主楼来袭 · 守住图书馆");
-            } else if let Some(msg) = notice {
-                s.notify(msg);
+        let first = self.sortie.as_ref().unwrap().defense.as_ref().unwrap().wave == 1;
+        if first {
+            self.step_minions(dt, 1., cap);
+        }
+        let s = self.sortie.as_mut().unwrap();
+        let d = s.defense.as_mut().unwrap();
+        let inside = s.hall.as_ref().map(|h| &h.grid);
+        if first {
+            d.visited |= hall::inside(self.player) && (self.player_h - library::DECK).abs() < 2.;
+            d.check_lines(
+                &self.mini_frogs,
+                self.player,
+                self.mini_walls.as_ref(),
+                inside,
+            );
+            let damage = d.garrison_fire(
+                dt,
+                &mut self.mini_frogs,
+                self.player,
+                self.player_h,
+                self.player_eye_h,
+            );
+            if damage > 0. {
+                self.hurt_typed(damage, DamageType::Physical, "守馆奶蛙");
             }
             return;
         }
         d.cooldown = (d.cooldown - dt).max(0.);
         d.pulse = (d.pulse - dt).max(0.);
         d.spawn(dt, &mut self.mini_frogs, &mut self.next_entity_id);
+        d.check_lines(
+            &self.mini_frogs,
+            self.player,
+            self.mini_walls.as_ref(),
+            inside,
+        );
         let msg = (cast == Some(5)).then(|| d.broadcast(&self.mini_frogs));
+        let hits = d.operate(dt, &mut self.mini_frogs, self.player, &mut self.life);
         let damage = d.march(
             dt,
             &mut self.mini_frogs,
@@ -415,14 +405,13 @@ impl Raid {
             self.player_h,
             self.player_eye_h,
         );
-        let hits = d.towers(dt, &self.mini_frogs);
         if let Some(msg) = msg {
             s.notify(msg);
         }
         if damage > 0. {
             self.hurt_typed(damage, DamageType::Physical, "小奶蛙");
         }
-        for (id, damage) in hits.into_iter().flatten() {
+        for (id, damage) in hits {
             if let Some(i) = self.mini_frogs.iter().position(|f| f.id == id) {
                 let previous = (self.hit_flash, self.hitmarker_crit);
                 self.damage_mini_frog(i, damage);
@@ -436,6 +425,9 @@ impl Raid {
         }
         let s = self.sortie.as_mut().unwrap();
         s.bank = s.bank.saturating_add(s.value);
+        if let Some(d) = s.defense.as_mut() {
+            d.break_time = 0.;
+        }
         self.outcome = if won { Result::Won } else { Result::Lost };
         self.clear_ads();
     }
@@ -452,22 +444,19 @@ impl Raid {
         if !d.visited || d.break_time > 0. || d.pending > 0 || !self.mini_frogs.is_empty() {
             return;
         }
-        s.value += 500 * d.wave as u32;
-        if d.wave == WAVES {
-            self.finish_defense(true);
-            return;
-        }
-        d.points += 1;
-        d.break_time = BREAK;
+        s.value = s.value.saturating_add(500 * d.wave.min(20));
+        d.reward(self.mini_frogs_defeated as u32);
+        self.ads = 0.;
+        self.ads_toggled = false;
         self.life = (self.life + 45.).min(100.);
         self.armor = (self.armor + 35.).min(MAX_ARMOR);
         s.kit.meds = (s.kit.meds + 1).min(crate::armory::CAPS[2]);
-        for (i, k) in WEAPONS.into_iter().enumerate() {
-            if self.unlocked[k.index()] {
-                self.ammo[k.index()] =
-                    (self.ammo[k.index()] + [120, 20][i]).min(crate::armory::CAPS[i] as u16);
-            }
-        }
+        d.resupply(
+            &mut self.ammo,
+            &self.unlocked,
+            &mut self.magazine,
+            [120, 20],
+        );
         s.notify("本波已守住 · 弹药、生命和护甲已补充");
     }
 }

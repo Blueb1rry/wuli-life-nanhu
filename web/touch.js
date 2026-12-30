@@ -360,6 +360,7 @@
       if (value === mode) return;
       mode = value;
       pad.dataset.mode = value;
+      byId('panels').querySelector('[data-code="Escape"]').textContent = value === 7 ? '暂停' : '返回';
       pad.hidden = !enabled || mode < 1;
       closeGuide(false);
       // Avoid re-entering Rust input callbacks while it is changing scene.

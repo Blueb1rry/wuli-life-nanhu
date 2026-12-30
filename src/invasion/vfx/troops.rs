@@ -226,7 +226,8 @@ pub(super) fn paint(
         match role {
             Troop::Regular => {}
             Troop::Scout => outfit.scout(mf.hop_phase),
-            Troop::Heavy => outfit.heavy(),
+            Troop::Heavy | Troop::Boss => outfit.heavy(),
+            Troop::Sniper => outfit.scout(mf.hop_phase),
             Troop::Medic => outfit.medic(),
         }
     }

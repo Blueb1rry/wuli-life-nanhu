@@ -293,7 +293,7 @@ fn gate(s: &mut Scene, foot: Vec3, pulse: f32) {
     }
 }
 
-fn flying_book(s: &mut Scene, start: Vec3, target: Vec2, t: f32) {
+pub(super) fn flying_book(s: &mut Scene, start: Vec3, target: Vec2, t: f32) {
     let end = xyz(target, floor(target) + 0.68);
     let path = |u: f32| start.lerp(end, u) + Vec3::Y * (3.4 * u * (1. - u));
     let p = path(t);
