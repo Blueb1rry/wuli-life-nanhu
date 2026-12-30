@@ -930,7 +930,11 @@ fn visible_minis(
 ) -> impl Iterator<Item = (&MiniFrog, usize)> + Clone {
     // A swarm may surround the camera. Give the biggest on-axis subject the
     // full mesh and cap the other close subjects at the second level.
+    let leader = raid.leader();
     let visible = raid.mini_frogs().iter().filter_map(move |mf| {
+        if leader == Some(mf.id) {
+            return None;
+        }
         let delta = mf.center() - cam_pos;
         let depth = delta.dot(forward);
         let distance = delta.length().max(0.1);
@@ -2422,7 +2426,9 @@ impl VfxAssets {
         first_person: bool,
     ) {
         let t = raid.time;
-        let rig = raid.frog_rig();
+        let leader = raid.leader_rig();
+        let draw_sculpt = leader.is_some() || !raid.extracting();
+        let rig = leader.map_or_else(|| raid.frog_rig(), |(_, rig)| rig);
         let cam_pos = cam.position;
         let cam_fwd = (cam.target - cam.position).normalize_or_zero();
         let cam_right = cam_fwd.cross(cam.up).try_normalize().unwrap_or(Vec3::X);
@@ -2480,9 +2486,7 @@ impl VfxAssets {
                     .all(|plane| plane.dot(center.extend(1.)) >= -radius)
             })
         };
-        if !raid.extracting()
-            && visible_sphere(rig.upper_point(Vec3::Y * 9.), 22. * rig.total_scale)
-        {
+        if draw_sculpt && visible_sphere(rig.upper_point(Vec3::Y * 9.), 22. * rig.total_scale) {
             if let Some(skin) = self.resident_skin.get_or_init(naiwa::web::Skin::new) {
                 skin.draw(
                     cam,

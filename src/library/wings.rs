@@ -126,7 +126,7 @@ pub(super) fn build(s: &mut Scene) {
     let mut rng = light::Seed(1391);
     for k in [-1., 1.] {
         shell(s, k);
-        let accent = if k < 0. { 0xa55744 } else { 0x427871 };
+        let accent = reading::zone(k);
         for end in [-1., 1.] {
             for dz in [5.8, 11., 15., 21., 27.] {
                 let z = end * dz;

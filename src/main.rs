@@ -1690,7 +1690,7 @@ impl Game {
                 ) * cam.up;
             }
         }
-        cam
+        self.raid.build_camera(cam)
     }
     fn orbit_zoom(&self) -> f32 {
         self.zoom
@@ -1923,6 +1923,9 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
     }
     if g.mode == PlayMode::Invasion {
         g.raid.draw(s, g.lite, g.eye_view());
+        if g.raid.planning() {
+            return;
+        }
     }
     let in_sight = |p: Vec2| {
         let diff = p - cam.target.xz();
@@ -2863,7 +2866,8 @@ async fn main() {
                     }
                 }
             }
-            music.update(&mut g, controls.suspended());
+            let silent = controls.suspended() || g.raid.planning();
+            music.update(&mut g, silent);
             menu.sync(&g, &controls, &music);
             #[cfg(target_arch = "wasm32")]
             g.sync_web_bank(&mut web_bank);
@@ -2968,7 +2972,7 @@ async fn main() {
         draw_mesh(&post_signs);
         draw_mesh(&life_signs);
         campus_scenery.draw_campus(cam, g.time, g.atmosphere, g.lite, g.calm, thermal);
-        if g.mode == PlayMode::Invasion {
+        if g.mode == PlayMode::Invasion && !g.raid.planning() {
             let vfx = invasion_vfx.get_or_insert_with(invasion::vfx::VfxAssets::new);
             vfx.draw_invasion(&g.raid, cam, g.lite, g.eye_view());
         }

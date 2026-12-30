@@ -4034,13 +4034,20 @@ impl Raid {
             best_p = hit;
         }
         let min_entity_t = ((chest - ray_o).dot(ray_d) + 0.2).max(0.4);
+        let leader = self.leader_target();
         for mf in &self.mini_frogs {
             if best_t <= min_entity_t {
                 break;
             }
-            if let Some(hit) =
-                little::Hop::new(mf).first_hit(ray_o + ray_d * min_entity_t, ray_o + ray_d * best_t)
+            let (from, to) = (ray_o + ray_d * min_entity_t, ray_o + ray_d * best_t);
+            let hit = if let Some((id, target)) = &leader
+                && mf.id == *id
             {
+                target.first_hit(from, to)
+            } else {
+                little::Hop::new(mf).first_hit(from, to)
+            };
+            if let Some(hit) = hit {
                 best_t = hit.distance(ray_o);
                 best_p = hit;
             }
@@ -4663,6 +4670,7 @@ impl Raid {
             }
         }
         // Step Mini Milk-Frogs with anti-crowding Boids separation, melee slot limits, and elite pounce.
+        let guarding = self.defending();
         let mut mini_player_dmg = 0.;
         let mut mini_bldg_hits: Vec<(usize, f32)> = Vec::new();
         let grid_for = |p| {
@@ -4690,7 +4698,7 @@ impl Raid {
         let mut nearest = [(f32::INFINITY, usize::MAX); 2];
         for (i, f) in self.mini_frogs.iter().enumerate() {
             positions[i] = f.pos;
-            if !f.elite {
+            if !f.elite && !self.sortie.as_ref().is_some_and(|s| s.holding_attack(f.id)) {
                 let d = f.pos.distance_squared(self.player);
                 if d < nearest[0].0 {
                     nearest[1] = nearest[0];
@@ -4704,6 +4712,9 @@ impl Raid {
         for (i, f) in self.mini_frogs.iter_mut().enumerate() {
             f.hit_flash = (f.hit_flash - dt).max(0.);
             f.attack_cd = (f.attack_cd - dt).max(0.);
+            if self.sortie.as_ref().is_some_and(|s| s.holding_attack(f.id)) {
+                continue;
+            }
             let to_p = self.player - f.pos;
             let dist = to_p.length();
             let grid = grid_for(f.pos);
@@ -4818,7 +4829,8 @@ impl Raid {
                 } else {
                     0.55
                 };
-            if f.attack_cd <= 0.
+            if !guarding
+                && f.attack_cd <= 0.
                 && f.pos.distance_squared(self.player) < 1.72_f32.powi(2)
                 && player_overlaps_height(self.player_h, self.player_eye_h, f.vertical_span())
                 && grid.is_none_or(|grid| grid.can_hit(f.pos, self.player))
@@ -5365,6 +5377,7 @@ impl Raid {
             hits.push(ev);
         };
         let targets = naiwa::Targets::new(self);
+        let leader = self.leader_target();
         let minis: [Option<_>; extraction::ACTOR_CAP] = std::array::from_fn(|i| {
             self.mini_frogs
                 .get(i)
@@ -5409,7 +5422,14 @@ impl Raid {
             }
             // 2. Use the same animated volumes as the reticle.
             for (id, pose) in minis.iter().flatten() {
-                if let Some(q) = pose.first_hit(prev, pr.pos) {
+                let hit = if let Some((leader_id, target)) = &leader
+                    && id == leader_id
+                {
+                    target.first_hit(prev, pr.pos)
+                } else {
+                    pose.first_hit(prev, pr.pos)
+                };
+                if let Some(q) = hit {
                     offer(q, HitEvent::Mini(*id, q, pr.kind));
                 }
             }
@@ -5469,7 +5489,7 @@ impl Raid {
                         || kind.boss_damage() * 1.4,
                         |id| crate::armory::GUNS[id].damage,
                     );
-                    let killed = self.damage_mini_frog(idx, damage);
+                    let killed = self.damage_mini_frog(idx, damage * self.weapon_bonus());
                     if self.hit_sfx == 6 {
                         self.hit_sfx = 0;
                     }

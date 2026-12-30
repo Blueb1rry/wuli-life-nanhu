@@ -27,6 +27,12 @@ impl Magazine {
         (loaded, total - loaded)
     }
 
+    // A new reserve must not fill a partially loaded or empty magazine.
+    pub(super) fn preserve_loaded(&mut self, kind: FirearmKind, total: u16) {
+        let (loaded, _) = self.counts(kind, total);
+        self.used[kind.index()] = self.capacity(kind) - loaded;
+    }
+
     pub(super) fn reloading(&self) -> bool {
         self.pending.is_some()
     }
@@ -85,21 +91,21 @@ impl super::Raid {
             }) << 30);
         #[link(wasm_import_module = "env")]
         unsafe extern "C" {
-            safe fn nanhu_solo_item(ptr: *const u8, len: usize, reserve: u16);
+            safe fn nanhu_solo_item(ptr: *const u8, len: usize, reserve: f64);
         }
         if let Some(kind) = self.equipped_firearm {
-            let (loaded, reserve) = self.magazine.counts(kind, self.ammo[kind.index()]);
+            let (loaded, reserve) = self.round_counts(kind);
             if let Some(id) = self.gun_id(kind) {
                 let name = crate::armory::GUNS[id].name;
-                nanhu_solo_item(name.as_ptr(), name.len(), reserve);
+                nanhu_solo_item(name.as_ptr(), name.len(), reserve as f64);
             }
             flags |= ((kind.index() as i32 + 1) << 10)
                 | (i32::from(loaded) << 14)
-                | (i32::from(reserve.min(255)) << 22);
+                | ((reserve.min(255) as i32) << 22);
         }
         if let Some(blade) = self.blade_pose() {
             let name = crate::armory::KNIVES[usize::from(blade.kind)];
-            nanhu_solo_item(name.as_ptr(), name.len(), 0);
+            nanhu_solo_item(name.as_ptr(), name.len(), 0.);
             flags |= (9 << 10) | (i32::from(blade.kind) << 14);
         }
         flags

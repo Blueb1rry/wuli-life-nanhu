@@ -304,6 +304,18 @@ for (const code of ['KeyL','Digit6','KeyU','KeyZ']) {
   key(code); env.nanhu_mode(1);
   assert.equal(env.nanhu_status(),1,code);
 }
+// Neither card selection nor building shortcuts are map exits. Pausing
+// and resuming the board should keep the cursor available as well.
+env.nanhu_mode(7);
+assert.equal(canvas.dataset.mode,'planning');
+for (const code of ['Enter','Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','KeyM','KeyR']) {
+  key(code);
+  assert.equal(env.nanhu_status(),0,code);
+}
+env.nanhu_mode(5); env.nanhu_mode(7);
+assert.equal(env.nanhu_status(),0);
+env.nanhu_mode(1);
+assert.equal(env.nanhu_status(),1);
 env.nanhu_mode(4);
 assert.equal(canvas.dataset.mode,'journal');
 env.nanhu_workshop_guide(1);
@@ -316,6 +328,10 @@ key('Enter');env.nanhu_mode(1);
 assert.equal(env.nanhu_status(),1);
 key('KeyV');
 assert.equal(env.nanhu_status(),2);
+env.nanhu_mode(7);
+assert.equal(env.nanhu_status(),0);
+env.nanhu_mode(1);
+assert.equal(env.nanhu_status(),2,'retain drag preference when leaving construction');
 env.nanhu_event(1);
 assert.equal(message.textContent,'');
 env.nanhu_event(0);

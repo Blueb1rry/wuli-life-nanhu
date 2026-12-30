@@ -210,7 +210,7 @@ impl Raid {
         }
         for (i, _) in targets {
             let at = self.mini_frogs[i].center();
-            let dead = self.damage_mini_frog(i, damage);
+            let dead = self.damage_mini_frog(i, damage * self.weapon_bonus());
             self.hit_sfx = self.hit_sfx.max(if dead { 2 } else { 1 });
             self.spawn_hit_sparks(at, color, if heavy { 5 } else { 3 });
             self.push_burst(at, 0.13, 0.5, color, BurstKind::Starburst);

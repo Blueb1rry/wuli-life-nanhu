@@ -126,6 +126,9 @@ impl Sortie {
         self.notice_time = 2.1;
     }
     pub(super) fn drop_pack(&mut self, pos: Vec2, elite: bool) {
+        if self.defense.is_some() && self.loot.len() >= 80 {
+            self.loot.remove(0);
+        }
         self.loot.push(Loot {
             pos,
             kind: if elite { Kind::Rare } else { Kind::Pack },
@@ -430,12 +433,25 @@ impl Raid {
                 Kind::Pack | Kind::Rare => {
                     run.packs += 1;
                     let rare = item.kind == Kind::Rare;
-                    run.value += if rare { 1500 } else { 500 };
-                    run.notify(if rare {
-                        "稀有物资入包  +1500"
+                    run.value = run.value.saturating_add(if rare { 1500 } else { 500 });
+                    if let Some(d) = &mut run.defense {
+                        let rounds = if rare { [90, 9] } else { [30, 3] };
+                        d.resupply(&mut self.ammo, &self.unlocked, &mut self.magazine, rounds);
+                        run.notify(match (rare, WEAPONS.map(|k| self.unlocked[k.index()])) {
+                            (true, [true, true]) => "稀有包 +1500 · 通用 +90  狙击 +9",
+                            (true, [false, true]) => "稀有包 +1500 · 狙击 +9",
+                            (true, _) => "稀有包 +1500 · 通用 +90",
+                            (false, [true, true]) => "物资包 +500 · 通用 +30  狙击 +3",
+                            (false, [false, true]) => "物资包 +500 · 狙击 +3",
+                            (false, _) => "物资包 +500 · 通用 +30",
+                        });
                     } else {
-                        "奶蛙物资入包  +500"
-                    });
+                        run.notify(if rare {
+                            "稀有物资入包  +1500"
+                        } else {
+                            "奶蛙物资入包  +500"
+                        });
+                    }
                 }
             }
         }
@@ -469,6 +485,9 @@ impl Raid {
         }
     }
     pub(super) fn step_sortie(&mut self, dt: f32, input: Input, cap: usize) {
+        if self.planning() {
+            return;
+        }
         let run = self.sortie.as_mut().unwrap();
         let defending = run.defense.is_some();
         if !defending {
@@ -536,6 +555,9 @@ impl Raid {
             && self.firearm_cd <= 0.
         {
             self.fire_firearm(k);
+            if defending {
+                self.feed_reserve(k);
+            }
             // The last round can auto-select the next weapon. Never apply
             // the outgoing burst's fractional time to its draw animation.
             if self.equipped_firearm == Some(k) {
@@ -581,7 +603,7 @@ impl Raid {
             }
         }
         if let Some(defense) = &run.defense {
-            defense.draw(s, self.time);
+            defense.draw(s, self.time, &self.mini_frogs, self.player);
             return;
         }
         let col = if self.exit_ready() {

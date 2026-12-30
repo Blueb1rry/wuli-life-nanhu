@@ -2,6 +2,7 @@
 //! relative to the original game deck. Only the first gallery is walkable.
 use super::*;
 mod detail;
+mod foyer;
 pub(super) use detail::shade_floor;
 const STONE: u32 = 0xe7dfcf;
 const TRIM: u32 = 0xb6aea0;
@@ -317,6 +318,7 @@ fn lounge(s: &mut Scene, k: f32) {
 
 pub(super) fn build(s: &mut Scene) {
     floor(s);
+    foyer::build(s);
     for n in 1..=3 {
         tier(s, n);
     }

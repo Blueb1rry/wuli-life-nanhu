@@ -160,6 +160,14 @@ async function run(browser,origin,host){
       }
       touch.state(0);
       checks.push(action.textContent==='互动');
+      // The game draws its own cards and camera tabs. Only pause should
+      // remain over the canvas while building, even at a bicycle rack.
+      touch.state(-10);touch.state(112);touch.mode(7);
+      const pause=document.querySelector('#panels [data-code="Escape"]');
+      checks.push(pause.textContent==='暂停' && hit(pause));
+      checks.push([...document.querySelectorAll('#pad button')].every(b=>b===pause || !b.getClientRects().length));
+      touch.mode(2);
+      checks.push(pause.textContent==='返回' && hit(pause));
       touch.mode(5);touch.state(-1);
       return checks;
     });
