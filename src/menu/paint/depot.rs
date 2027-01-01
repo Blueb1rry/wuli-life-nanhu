@@ -136,6 +136,10 @@ pub(in crate::menu) struct Depot {
     msg: String,
 }
 impl Depot {
+    #[cfg(target_arch = "wasm32")]
+    pub(in crate::menu) fn showing_guns(&self) -> bool {
+        self.section == FIREARMS
+    }
     pub(in crate::menu) fn new(defense: bool) -> Self {
         Self {
             defense,

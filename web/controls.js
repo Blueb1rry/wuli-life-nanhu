@@ -234,59 +234,69 @@
         const note = completed < total ? '场景准备  ' + (completed + 1) + ' / ' + total : '准备完成';
         window.nanhuBoot?.(label, 68 + 32 * Math.min(1,fraction), note);
       };
-      // Start once when the title is interactive. The character picker shares
-      // any outstanding request, including a retry of a failed background fetch.
-      const raidHash = 'embedded-raid-assets';
-      let packed, fetching = false, waiting = false, failed = false, consumed = false;
-      async function fetchPack() {
-        if (fetching || consumed || packed) return;
-        fetching = true;
-        failed = false;
-        const abort = new AbortController();
-        const timer = setTimeout(() => abort.abort(), 90000);
-        const panel = document.getElementById('raid-load');
-        const status = panel.querySelector('span'), retry = panel.querySelector('button');
-        retry.hidden = true;
-        status.textContent = '正在加载奶蛙模型与贴图…';
-        try {
-          if (delivery) {
-            packed = await delivery.get('raid.bin', !!retry.onclick);
-            return;
+      // The shared raid bundle warms up after the title. The library pack is
+      // first requested by the library menu. The two prefetches may overlap,
+      // but only the reader awaited by Rust owns the retry panel.
+      function packReader(name, hash, label) {
+        let bytes, fetching = false, waiting = false, failed = false, consumed = false;
+        let retrying = false;
+        async function fetchPack() {
+          if (fetching || consumed || bytes) return;
+          fetching = true;
+          failed = false;
+          const abort = new AbortController();
+          const timer = setTimeout(() => abort.abort(), 90000);
+          try {
+            if (delivery) {
+              bytes = await delivery.get(name, retrying);
+              return;
+            }
+            const response = await fetch('./' + name, {signal:abort.signal, cache:retrying ? 'reload' : 'default'});
+            if (!response.ok) throw Error('pack');
+            const data = new Uint8Array(await response.arrayBuffer());
+            const sum = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+            if (Array.from(sum, x => x.toString(16).padStart(2,'0')).join('') !== hash) throw Error('pack');
+            bytes = data;
+          } catch {
+            retrying = true;
+            failed = waiting;
+            if (waiting) show(true);
+          } finally {
+            clearTimeout(timer);
+            fetching = false;
           }
-          const response = await fetch('./raid.bin', {signal:abort.signal, cache:retry.onclick ? 'reload' : 'default'});
-          if (!response.ok) throw Error('pack');
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          const sum = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-          if (Array.from(sum, x => x.toString(16).padStart(2,'0')).join('') !== raidHash) throw Error('pack');
-          packed = bytes;
-        } catch {
-          failed = waiting;
-          status.textContent = '奶蛙资源加载失败，请检查网络';
-          retry.hidden = false;
-          retry.onclick = fetchPack;
-        } finally {
-          clearTimeout(timer);
-          fetching = false;
         }
-      }
-      env.nanhu_pack = (ptr, len) => {
-        if (!packed && !fetching && !failed) fetchPack();
-        if (!ptr) {
-          if (len && !waiting && !packed) {
+        function show(error) {
+          const panel = document.getElementById('raid-load');
+          const retry = panel.querySelector('button');
+          panel.hidden = false;
+          panel.querySelector('span').textContent = error
+            ? label + '加载失败，请检查网络' : '正在加载' + label + '…';
+          retry.hidden = !error;
+          retry.onclick = error ? () => { show(false); fetchPack(); } : null;
+        }
+        return (ptr, len) => {
+          if (!ptr && len && !waiting && !bytes) {
             waiting = true;
-            document.getElementById('raid-load').hidden = false;
+            show(false);
             touch?.mode(0);
           }
-          return packed?.length || 0;
-        }
-        if (packed?.length !== len) return 0;
-        new Uint8Array(wasm_memory.buffer, ptr, len).set(packed);
-        consumed = true;
-        packed = null;
-        document.getElementById('raid-load').hidden = true;
-        screen.focus({preventScroll:true});
-        return len;
-      };
+          if (!bytes && !fetching && !failed) fetchPack();
+          if (!ptr) return bytes?.length || 0;
+          if (bytes?.length !== len) return 0;
+          new Uint8Array(wasm_memory.buffer, ptr, len).set(bytes);
+          consumed = true;
+          bytes = null;
+          if (waiting) {
+            document.getElementById('raid-load').hidden = true;
+            screen.focus({preventScroll:true});
+          }
+          return len;
+        };
+      }
+      const raidPack = packReader('raid.bin', 'embedded-raid-assets', '奶蛙模型与贴图');
+      const fieldPack = packReader('field.bin', 'embedded-field-assets', '图书馆装备');
+      env.nanhu_pack = (ptr, len, id) => (id === 1 ? fieldPack : raidPack)(ptr, len);
       // Only an explicit Start/Resume action asks for pointer capture.
       env.nanhu_resume = () => {
         if (mode !== 5) return;
@@ -940,7 +950,7 @@
       env.nanhu_update_check = () => {
         if (delivery && !preloadStarted) {
           preloadStarted = true;
-          setTimeout(() => delivery.whenActive(fetchPack), 250);
+          setTimeout(() => delivery.whenActive(() => raidPack(0, 0)), 250);
         }
         if (updStatus === 1) return;
         updStatus = 1;
@@ -1202,7 +1212,7 @@
     else if (location.origin === 'https://app.liunianai.cn') fail();
     else {
       window.nanhuBoot?.('正在启动游戏引擎', 4, '正在读取本地构建');
-      start('./nanhu.wasm?v=182-reload30');
+      start('./nanhu.wasm?v=184-field');
     }
   }
 })();

@@ -24,7 +24,7 @@ async function test() {
   try {
     const ctx = await browser.newContext({viewport:{width:844,height:390},isMobile:true,hasTouch:true});
     const downloads = [], seats = [], errors = [];
-    let busy = true, truncate = false, disconnected = false;
+    let busy = true, truncate = false, disconnected = false, badField = false;
     await ctx.route('**/*', r => {
       const url = r.request().url();
       if (url === site + '/nanhu-session.php') {
@@ -47,6 +47,9 @@ async function test() {
       if (!Object.hasOwn(files, file)) return r.abort();
       if (loader && file==='delivery.js') return r.fulfill({body:loader,contentType:'application/javascript'});
       if (/\.(bin|wasm)$/.test(file)) downloads.push(file);
+      if (badField && (file === 'field.bin' || file.startsWith('field-0-'))) {
+        return r.fulfill({body:'damaged library pack'});
+      }
       if (truncate && file.startsWith('raid-0-')) return r.fulfill({body:'truncated'});
       return r.fulfill({path:path.join(root,'site',file)});
     });
@@ -104,6 +107,48 @@ async function test() {
     await page.waitForTimeout(800);
     await page.evaluate(() => window.nanhuDelivery.get('raid.bin').then(() => true));
     assert.deepEqual(downloads,[]);
+    // A normal title visit must never download library equipment. Enter
+    // through the actual menus and corrupt both a chunk and its fallback.
+    const openGuns = async () => {
+      const at = name => page.waitForSelector('#glcanvas[data-menu-page="'+name+'"]');
+      const tap = async (x, y, depot=false) => {
+        const scale = 390 / (depot ? 686 : 720);
+        const left = depot ? (844 - 1058 * scale) / 2 : 844 * .076;
+        await page.touchscreen.tap(left + x * scale,195 + (y - (depot ? 328 : 360)) * scale);
+        await page.waitForTimeout(330);
+      };
+      await at('title');
+      await tap(116,307);
+      await at('panel');
+      assert(!downloads.some(f=>f.startsWith('field')));
+      await tap(138,493);
+      await at('library');
+      await tap(244,575);
+      await at('depot');
+      await tap(390,106,true);
+    };
+    badField = true;
+    await openGuns();
+    const retry = page.locator('#raid-load button');
+    await retry.waitFor({state:'visible'});
+    assert(downloads.some(f=>f.startsWith('field-0-')) && downloads.includes('field.bin'));
+    badField = false;
+    await retry.tap();
+    await page.locator('#raid-load').waitFor({state:'hidden'});
+    await page.waitForFunction(async () => (await (await caches.open('nanhu-assets-v1')).keys())
+      .some(k=>k.url.includes('/field.bin/')));
+    await page.waitForFunction(()=>document.querySelector('canvas').dataset.menuPage==='depot');
+    await page.waitForTimeout(600);
+    assert.deepEqual(errors,[]);
+    downloads.length = 0;
+    await page.reload();
+    await menu();
+    await page.waitForTimeout(800);
+    await openGuns();
+    await page.locator('#raid-load').waitFor({state:'hidden'});
+    await page.waitForTimeout(600);
+    assert.deepEqual(downloads,[]);
+    console.log('PASS lazy library pack, failed integrity check, manual retry and warm armory');
     // Damaged cache must never reach the renderer. Recover via the full file
     // when one of the edge chunks is also damaged.
     await page.evaluate(async () => {

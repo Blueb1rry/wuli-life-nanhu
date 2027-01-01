@@ -300,7 +300,13 @@ impl Menu {
     pub(crate) fn open_armory(&mut self) {
         self.depot = Some(paint::Depot::new(self.mission == Mission::Defend));
     }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn showing_guns(&self) -> bool {
+        self.depot.as_ref().is_some_and(paint::Depot::showing_guns)
+    }
     pub(crate) fn open_extraction(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        invasion::web_pack::FIELD.prefetch();
         self.from = Modes(None);
         self.previous = 3;
         self.change(Extraction, 0);
@@ -792,12 +798,12 @@ impl Menu {
             (Pause, 2) => self.open(Return),
             (Modes(None), 2) => {
                 #[cfg(target_arch = "wasm32")]
-                invasion::web_pack::prefetch();
+                invasion::web_pack::RAID.prefetch();
                 self.change(Notice(None, PlayMode::Invasion), 0);
             }
             (Modes(None), 3) => {
                 #[cfg(target_arch = "wasm32")]
-                invasion::web_pack::prefetch();
+                invasion::web_pack::RAID.prefetch();
                 // Fresh entries start on defense. Returning from a round
                 // or the armory keeps both the selected mission and drop.
                 self.mission = Mission::Defend;

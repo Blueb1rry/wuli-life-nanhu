@@ -2922,7 +2922,12 @@ async fn main() {
                         ]);
                         inv_loader.show_initial().await;
                         #[cfg(target_arch = "wasm32")]
-                        invasion::web_pack::ready().await;
+                        {
+                            invasion::web_pack::RAID.ready().await;
+                            if g.raid.extracting() {
+                                invasion::web_pack::FIELD.ready().await;
+                            }
+                        }
                         inv_loader
                             .pause_step("正在同步南湖校区场景…", 1.0, 0.28)
                             .await;
@@ -2998,6 +3003,11 @@ async fn main() {
             if controls.paused() {
                 if saved.pending() {
                     g.save_records(&mut saved);
+                }
+                // Opening the armory can precede the first combat round.
+                #[cfg(target_arch = "wasm32")]
+                if menu.showing_guns() {
+                    invasion::web_pack::FIELD.ready().await;
                 }
                 menu.draw(&font, notice_font.as_ref(), &g, &controls, &music);
                 #[cfg(not(target_arch = "wasm32"))]

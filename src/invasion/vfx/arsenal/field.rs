@@ -16,26 +16,34 @@ struct Chunk {
     indices: Vec<u16>,
 }
 struct Model {
-    geometry: &'static [u8],
-    atlas: &'static [u8],
+    geometry: fn() -> &'static [u8],
+    atlas: fn() -> &'static [u8],
     chunks: OnceLock<Vec<Chunk>>,
 }
 
-macro_rules! field_model {
-    ($id:literal) => {
-        Model {
-            geometry: include_bytes!(concat!("../../../../assets/field/", $id, ".mesh")),
-            atlas: include_bytes!(concat!("../../../../assets/field/", $id, ".png")),
-            chunks: OnceLock::new(),
-        }
-    };
-}
-
+// Keep the asset calls literal for the public Web manifest. Resolve them
+// only when the corresponding pack is available.
 static MODELS: [Model; 4] = [
-    field_model!("23"),
-    field_model!("24"),
-    field_model!("12"),
-    field_model!("31"),
+    Model {
+        geometry: || raid_asset!("field/23.mesh.z"),
+        atlas: || raid_asset!("field/23.webp"),
+        chunks: OnceLock::new(),
+    },
+    Model {
+        geometry: || raid_asset!("field/24.mesh.z"),
+        atlas: || raid_asset!("field/24.webp"),
+        chunks: OnceLock::new(),
+    },
+    Model {
+        geometry: || raid_asset!("field/12.mesh.z"),
+        atlas: || raid_asset!("field/12.webp"),
+        chunks: OnceLock::new(),
+    },
+    Model {
+        geometry: || raid_asset!("field/31.mesh.z"),
+        atlas: || raid_asset!("field/31.webp"),
+        chunks: OnceLock::new(),
+    },
 ];
 fn index(id: usize) -> Option<usize> {
     Some(match id {
@@ -53,7 +61,8 @@ fn atlas(i: usize) -> Texture2D {
     MAPS.with(|maps| {
         maps[i]
             .get_or_init(|| {
-                let tex = Texture2D::from_file_with_format(MODELS[i].atlas, Some(ImageFormat::Png));
+                let tex =
+                    Texture2D::from_file_with_format((MODELS[i].atlas)(), Some(ImageFormat::WebP));
                 tex.set_filter(FilterMode::Linear);
                 tex
             })
@@ -61,7 +70,16 @@ fn atlas(i: usize) -> Texture2D {
     })
 }
 
-fn decode(mut bytes: &[u8]) -> Vec<Chunk> {
+// The exporter stores each byte lane contiguously within one draw batch.
+// Transpose back while decoding, without another full-size staging buffer.
+fn records<const N: usize>(data: &[u8], count: usize) -> impl Iterator<Item = [u8; N]> + '_ {
+    (0..count).map(move |i| std::array::from_fn(|j| data[j * count + i]))
+}
+
+fn decode(compressed: &[u8]) -> Vec<Chunk> {
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 2 * 1024 * 1024)
+        .expect("verified field mesh");
+    let mut bytes = raw.as_slice();
     let mut chunks = Vec::new();
     while !bytes.is_empty() {
         let part = bytes[0];
@@ -69,10 +87,7 @@ fn decode(mut bytes: &[u8]) -> Vec<Chunk> {
         let size = u16::from_le_bytes([bytes[3], bytes[4]]) as usize;
         assert!(count <= MAX_BATCH_VERTS && size <= MAX_BATCH_INDICES);
         let (data, rest) = bytes[5..].split_at(17 * count);
-        let points = data
-            .as_chunks::<17>()
-            .0
-            .iter()
+        let points = records::<17>(data, count)
             .map(|v| {
                 let short = |i: usize| i16::from_le_bytes([v[i], v[i + 1]]) as f32;
                 let axis = |i: usize| {
@@ -93,12 +108,7 @@ fn decode(mut bytes: &[u8]) -> Vec<Chunk> {
             })
             .collect();
         let (data, remainder) = rest.split_at(size * 2);
-        let indices = data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|v| u16::from_le_bytes([v[0], v[1]]))
-            .collect();
+        let indices = records::<2>(data, size).map(u16::from_le_bytes).collect();
         chunks.push(Chunk {
             part,
             points,
@@ -128,7 +138,7 @@ pub(in crate::invasion::vfx) fn draw(
         return paint(batch, pose, id, load);
     };
     let model = &MODELS[i];
-    let chunks = model.chunks.get_or_init(|| decode(model.geometry));
+    let chunks = model.chunks.get_or_init(|| decode((model.geometry)()));
     let live = batch.texture.is_some();
     batch.flush();
     let previous = if live {
@@ -231,6 +241,59 @@ mod tests {
                     assert!(near < 0.03, "gun {id} muzzle {near}");
                 }
             }
+        }
+    }
+
+    // Baseline hashes are the decoded RGBA planes and original interleaved
+    // mesh streams from the approved four-gun build, before repacking.
+    #[test]
+    fn lossless_field_assets_match_original_pixels_and_meshes() {
+        use crate::update::sha256_bytes;
+        for (id, rgba, mesh) in [
+            (
+                23,
+                "deb01f76211bc79bd3eba1428a2d961215e1a2e7f7620311c5942046b5d9f4d0",
+                "3a6c295dd391b586c5a8796adfac9ae3a5ab0ec74652cc99d56009bbbc43c533",
+            ),
+            (
+                24,
+                "bdd0e5a5f72cee863bd83836025680ad91dd01a80749f0f03224513d96d85bb3",
+                "6581b33017d4278539533e5dcac5d8512790dfed317fd970bce09152958002d2",
+            ),
+            (
+                12,
+                "fc6165999cd695e7479c62ccfa12f623d096867560ffef95ed097dd511e5c6ed",
+                "d6d84d0a864ba98ecba1b49454bbd0f5122a7825a81033c01b87cc60ac02a2d2",
+            ),
+            (
+                31,
+                "7b027625c6fae81283ea2d8458b6089e04c28c19858eb727854e2730221e3c8b",
+                "16eb0e0ccadedd847fc84e720fef49d5301bed852e33fd71558678f65a740736",
+            ),
+        ] {
+            let model = &MODELS[index(id).unwrap()];
+            let pixels = image::load_from_memory_with_format((model.atlas)(), ImageFormat::WebP)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(sha256_bytes(&pixels), rgba, "texture {id}");
+            let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+                (model.geometry)(),
+                2 * 1024 * 1024,
+            )
+            .unwrap();
+            let mut bytes = raw.as_slice();
+            let mut original = Vec::new();
+            while !bytes.is_empty() {
+                let count = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+                let size = u16::from_le_bytes([bytes[3], bytes[4]]) as usize;
+                original.extend_from_slice(&bytes[..5]);
+                let (points, rest) = bytes[5..].split_at(17 * count);
+                let (indices, tail) = rest.split_at(2 * size);
+                original.extend(records::<17>(points, count).flatten());
+                original.extend(records::<2>(indices, size).flatten());
+                bytes = tail;
+            }
+            assert_eq!(sha256_bytes(&original), mesh, "geometry {id}");
         }
     }
 }

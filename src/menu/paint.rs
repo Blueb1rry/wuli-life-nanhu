@@ -2008,16 +2008,14 @@ impl Menu {
             ] {
                 l.text(font, label, x, 297., 16., c(PALE));
             }
-            let count = if local {
-                history.len()
-            } else {
-                lb.entries.len()
-            };
-            for idx in 0..count.min(10) {
-                let (rank, who, score, detail) = if local {
-                    let record = &history[idx];
+            // Local rows have no server rank. Only format the visible page.
+            let local_rows = history
+                .iter()
+                .take(if local { 10 } else { 0 })
+                .enumerate()
+                .map(|(i, record)| {
                     (
-                        idx as u32 + 1,
+                        i as u32 + 1,
                         if record.resumed {
                             "续战"
                         } else {
@@ -2026,15 +2024,20 @@ impl Menu {
                         record.score(),
                         format!("{} 波 · 共击败 {} 只", record.waves, record.kills),
                     )
-                } else {
-                    let row = &lb.entries[idx];
+                });
+            let online_rows = lb
+                .entries
+                .iter()
+                .take(if local { 0 } else { 10 })
+                .map(|row| {
                     (
                         row.rank,
                         row.display_name.as_str(),
                         row.score_value,
                         row.detail(lb.board),
                     )
-                };
+                });
+            for (idx, (rank, who, score, detail)) in local_rows.chain(online_rows).enumerate() {
                 let y = 322. + idx as f32 * 22.;
                 if idx % 2 == 1 {
                     l.rect(

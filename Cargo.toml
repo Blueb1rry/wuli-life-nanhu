@@ -16,6 +16,9 @@ frame-benchmark = []
 
 [dependencies]
 macroquad = "=0.4.16"
+# Enable lossless WebP on Macroquad's existing image crate. No native codec.
+image = { version = "0.24.9", default-features = false, features = ["webp"] }
+miniz_oxide = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -2,17 +2,17 @@
 //! Collapse and particle damage affect only this round.
 use super::*;
 // Ordinary builds keep the embedded bytes. Public Web builds supply a manifest
-// generated from these same calls and fetch the original assets as one file.
+// generated from these same calls and fetch the shared and library-only packs separately.
 macro_rules! raid_asset {
     ($name:literal) => {{
         #[cfg(target_arch = "wasm32")]
         if let Some(index) = option_env!("NANHU_WEB_PACK") {
-            super::web_pack::asset(index, $name)
+            $crate::invasion::web_pack::asset(index, $name)
         } else {
-            &include_bytes!(concat!("../../assets/", $name))[..]
+            &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/", $name))[..]
         }
         #[cfg(not(target_arch = "wasm32"))]
-        &include_bytes!(concat!("../../assets/", $name))[..]
+        &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/", $name))[..]
     }};
 }
 mod draw;

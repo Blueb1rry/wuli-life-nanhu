@@ -39,17 +39,22 @@ def build(work):
     env = os.environ.copy()
     # The public release can stream the invasion-only resources after the
     # title loads. Ordinary cargo builds still embed every asset for offline use.
-    pack = bytearray()
+    raid, field = bytearray(), bytearray()
     offsets = []
     assets = set()
     for file in (src / "src/invasion").rglob("*.rs"):
-        assets.update(re.findall(r'raid_asset!\("([\w.-]+)"\)', file.read_text(encoding="utf8")))
+        assets.update(re.findall(r'raid_asset!\("((?:field/)?[\w.-]+)"\)', file.read_text(encoding="utf8")))
     if not assets:
         raise ValueError("No invasion resources found")
     for name in sorted(assets):
+        if ".." in name:
+            raise ValueError("Invalid raid asset name")
+        pack = field if name.startswith("field/") else raid
         content = (src / "assets" / name).read_bytes()
         offsets.append(f"{name}:{len(pack)}:{len(content)}")
         pack.extend(content)
+    if not field or not raid:
+        raise ValueError("Missing library or invasion resources")
     env["NANHU_WEB_PACK"] = ",".join(offsets)
     for name in ("NANHU_PRO", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
         env.pop(name, None)
@@ -67,11 +72,12 @@ def build(work):
         raise ValueError("Missing WebAssembly header")
     files = {name: (src / "web" / name).read_bytes() for name in WEB_FILES}
     files["nanhu.wasm"] = wasm
-    files["raid.bin"] = bytes(pack)
-    marker = b"'embedded-raid-assets'"
-    if files["controls.js"].count(marker) != 1:
-        raise ValueError("Missing raid bundle reference")
-    files["controls.js"] = files["controls.js"].replace(marker, f"'{digest(pack)}'".encode())
+    for name, data in (("raid", raid), ("field", field)):
+        files[f"{name}.bin"] = bytes(data)
+        marker = f"'embedded-{name}-assets'".encode()
+        if files["controls.js"].count(marker) != 1:
+            raise ValueError(f"Missing {name} bundle reference")
+        files["controls.js"] = files["controls.js"].replace(marker, f"'{digest(data)}'".encode())
     files["project-LICENSE.txt"] = (ROOT / "LICENSE").read_bytes()
     files["ProggyClean-LICENSE.txt"] = (src / "vendor/macroquad/LICENSE-ProggyClean").read_bytes()
     return files
@@ -94,7 +100,7 @@ def stamp(files, parent, child):
 def package(files, folder):
     # Use versioned paths, since the edge may ignore query parameters.
     assets = {}
-    for name in ("nanhu.wasm", "raid.bin"):
+    for name in ("nanhu.wasm", "raid.bin", "field.bin"):
         data = files[name]
         compressed = gzip.compress(data, compresslevel=6, mtime=0)
         size = (len(compressed) + 2) // 3

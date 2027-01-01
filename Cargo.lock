@@ -1365,7 +1365,9 @@ dependencies = [
 name = "wuli-life-nanhu"
 version = "1.8.4"
 dependencies = [
+ "image",
  "macroquad",
+ "miniz_oxide 0.9.1",
  "rodio",
  "serde",
  "serde_json",

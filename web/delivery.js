@@ -166,7 +166,7 @@
     if (name === 'nanhu.wasm') show('正在下载游戏资源', 4 + percent * .57, '正在接收资源分块');
     else {
       progress.hidden = false;
-      progress.textContent = '奶蛙资源  ' + percent + '%';
+      progress.textContent = (name === 'field.bin' ? '图书馆装备  ' : '奶蛙资源  ') + percent + '%';
     }
   }
   async function network(name, file, retry, signal) {
@@ -275,7 +275,7 @@
         ? navigator.locks.request('nanhu:' + files[name].hash, work) : work()).catch(work);
       inFlight.set(name, request.finally(() => {
         inFlight.delete(name);
-        if (name === 'raid.bin') progress.hidden = true;
+        if (name !== 'nanhu.wasm' && !inFlight.has('raid.bin') && !inFlight.has('field.bin')) progress.hidden = true;
       }));
     }
     return inFlight.get(name);
