@@ -1259,7 +1259,7 @@ impl Menu {
                     "单击右键持续开镜，T / 中键切换红外热成像（滚轮调倍率）。"
                 },
             ],
-            PlayMode::Daily => [
+            PlayMode::Race | PlayMode::Daily => [
                 "本模式包含虚构的冲突、受伤和追捕情节。",
                 "攻击或驾车撞到行人会造成伤害，并可能引发追捕。",
                 "车辆也可能损坏设施。请勿在现实中模仿危险行为。",
@@ -2310,8 +2310,22 @@ impl Menu {
         l.key(font, "W", 3., 658., 25.);
         l.key(font, "S", 32., 658., 25.);
         l.text(font, "选择", 68., 676., 15., WHITE);
-        l.key(font, "Enter", 126., 658., 54.);
-        l.text(font, "确认", 192., 676., 15., WHITE);
+        let editing = self.on_setting_value();
+        let enter_x = if editing { 224. } else { 126. };
+        if editing {
+            l.key(font, "A", 114., 658., 25.);
+            l.key(font, "D", 143., 658., 25.);
+            l.text(font, "调整", 179., 676., 15., WHITE);
+        }
+        l.key(font, "Enter", enter_x, 658., 54.);
+        l.text(
+            font,
+            if editing { "确认并返回" } else { "确认" },
+            enter_x + 66.,
+            676.,
+            15.,
+            WHITE,
+        );
         if self.page == Title {
             self.update_badge(&l, font);
             self.title_notice_capsule(&l, font, cloud_font, has_cloud_font);
@@ -2322,8 +2336,9 @@ impl Menu {
                 l.text(font, "排行榜", 394., 676., 15., c(0x79f1c6));
             }
         } else {
-            l.key(font, "Esc", 248., 658., 42.);
-            l.text(font, "返回", 302., 676., 15., WHITE);
+            let esc_x = if editing { 388. } else { 248. };
+            l.key(font, "Esc", esc_x, 658., 42.);
+            l.text(font, "返回", esc_x + 54., 676., 15., WHITE);
         }
         if l.w / l.scale > 810. {
             let x = l.local(pt(l.w - l.origin.x, 0.)).x - 147.;

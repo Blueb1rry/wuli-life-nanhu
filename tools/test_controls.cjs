@@ -366,7 +366,7 @@ env.nanhu_vocal(4,2,24000,0.09,10.8);
 assert.equal(env.nanhu_music(0.08),1);
 assert.equal(music.volume,0.08);
 music.currentTime=17;
-for (const code of ['KeyI','KeyJ','KeyN','KeyK','KeyP','BracketRight','BracketLeft','KeyL','KeyG','Digit1','Digit7','Digit8','KeyF','KeyX','KeyC','KeyZ','Space','Enter','Tab','KeyU','F1','F2','F3','F4','F6']) {
+for (const code of ['KeyI','KeyJ','KeyN','KeyK','KeyP','BracketRight','BracketLeft','KeyL','KeyG','Digit1','Digit7','Digit8','KeyF','KeyX','KeyC','KeyZ','Space','Enter','NumpadEnter','Tab','KeyU','F1','F2','F3','F4','F6']) {
   let taken=false;
   canvas.send('keydown',{code,preventDefault(){taken=true;}});
   assert.equal(taken,true,code);
@@ -421,6 +421,33 @@ for (const code of ['Backspace','Enter','F2']) {
 env.nanhu_workshop_guide(0);
 key('Enter');env.nanhu_mode(1);
 assert.equal(env.nanhu_status(),1);
+// A key arriving on the result screen must not silently opt into dragging.
+env.nanhu_event(1);
+move(74,-13);
+key('KeyV');
+env.nanhu_event(0);
+assert.equal(env.nanhu_status(),1,'keep capture across death');
+assert.deepEqual(sample(),[0,0]);
+move(19,-5);assert.deepEqual(sample(),[19,-5]);
+for (const restart of ['Enter','KeyR',null]) {
+  env.nanhu_mode(0);
+  canvas.requestPointerLock=deny; click(); env.nanhu_mode(1);
+  assert.equal(env.nanhu_status(),2);
+  env.nanhu_event(1);
+  canvas.requestPointerLock=grant;
+  if (restart) key(restart);
+  env.nanhu_event(0);
+  assert.equal(env.nanhu_status(),1,'restore on '+(restart || 'countdown'));
+  move(12,7);assert.deepEqual(sample(),[12,7]);
+}
+env.nanhu_mode(0);
+canvas.requestPointerLock=deny;click();env.nanhu_mode(1);
+env.nanhu_event(1);env.nanhu_event(0);
+assert.equal(env.nanhu_status(),2,'denied automatic capture keeps drag available');
+canvas.requestPointerLock=grant;
+key('KeyW');
+assert.equal(env.nanhu_status(),1,'retry on the first movement gesture');
+move(-17,9);assert.deepEqual(sample(),[-17,9]);
 key('KeyV');
 assert.equal(env.nanhu_status(),2);
 env.nanhu_mode(7);

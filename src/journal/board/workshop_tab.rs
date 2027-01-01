@@ -9,7 +9,12 @@ const INVITE: Rect = Rect::new(24., 324., 284., 62.);
 const QUIT: Rect = Rect::new(673., 10., 149., 50.);
 const PREV: Rect = Rect::new(24., 398., 128., 60.);
 const NEXT: Rect = Rect::new(180., 398., 128., 60.);
-const ROUTE: Rect = Rect::new(350., 205., 470., 180.);
+const ROUTE: Rect = Rect::new(350., 234., 470., 170.);
+const TRACK_CHIPS: [Rect; 3] = [
+    Rect::new(358., 162., 116., 34.),
+    Rect::new(480., 162., 116., 34.),
+    Rect::new(602., 162., 116., 34.),
+];
 fn row(i: usize) -> Rect {
     Rect::new(24., 88. + i as f32 * 76., 284., 68.)
 }
@@ -116,19 +121,24 @@ impl Game {
         }
         let active = w.current().map(|(_, r)| r.pack);
         if is_key_pressed(Backspace) || hit(QUIT) {
-            if active.is_some() {
+            if self.race.active {
+                self.stop_race();
+            } else if active.is_some() {
                 w.stop();
                 self.say("已结束工坊活动".into());
             }
             return Some(true);
         }
         let picked = self.pick_workshop(p, click);
-        if picked {
-            if let Some(i) = self.journal.workshop.campus {
+        if let Some(i) = self.journal.workshop.campus {
+            if picked {
                 self.start_campus_route(walls, i);
-            } else if active != Some(self.journal.workshop.selected) {
-                self.start_workshop();
             }
+        } else if picked && self.race.active {
+            // A race owns the wheel; a pack starts only after it ends.
+            self.say("先按 Backspace 结束比赛，再开始其他作品".into());
+        } else if picked && active != Some(self.journal.workshop.selected) {
+            self.start_workshop();
         }
         Some(picked)
     }
@@ -174,16 +184,17 @@ impl Game {
             }
             return is_key_pressed(Enter) || is_key_pressed(Space) || click && p.button();
         }
+        let entries = workshop::entries();
         let page = w.selected / PAGE;
-        let pages = PACKS.len().div_ceil(PAGE);
+        let pages = entries.div_ceil(PAGE);
         for (i, key) in [Key1, Key2, Key3, Key4].into_iter().enumerate() {
             let index = page * PAGE + i;
-            if index < PACKS.len() && (is_key_pressed(key) || hit(row(i))) {
+            if index < entries && (is_key_pressed(key) || hit(row(i))) {
                 w.select(index);
             }
         }
         if is_key_pressed(Up) || is_key_pressed(W) {
-            w.select(w.selected + PACKS.len() - 1);
+            w.select(w.selected + entries - 1);
         }
         if is_key_pressed(Down) || is_key_pressed(S) {
             w.select(w.selected + 1);
@@ -194,7 +205,20 @@ impl Game {
         if pages > 1 && hit(NEXT) {
             w.select((page + 1) % pages * PAGE);
         }
-        let count = PACKS[w.selected].steps.len().div_ceil(PAGE);
+        if workshop::pack_of(w.selected).is_none() && is_key_pressed(T) {
+            w.track = (w.track + 1) % race::TRACKS.len();
+            w.preview = 0;
+        }
+        for (i, chip) in TRACK_CHIPS.into_iter().enumerate() {
+            if hit(chip) {
+                w.track = i;
+                w.preview = 0;
+            }
+        }
+        let count = match workshop::pack_of(w.selected) {
+            Some(pack) => PACKS[pack].steps.len().div_ceil(PAGE),
+            None => race::track(w.track).gates.len().div_ceil(PAGE),
+        };
         if is_key_pressed(Right) || hit(ROUTE) {
             w.preview = (w.preview + 1) % count;
         }
@@ -371,29 +395,55 @@ impl Game {
             return;
         }
         let page = w.selected / PAGE;
-        for (i, pack) in PACKS.iter().enumerate().skip(page * PAGE).take(PAGE) {
-            let timer = if pack.limit == 0 {
-                "自由".to_owned()
-            } else {
-                format!("{} 秒", pack.limit)
+        for slot in 0..PAGE {
+            let entry = page * PAGE + slot;
+            if entry >= workshop::entries() {
+                break;
+            }
+            let (title, detail, status) = match workshop::pack_of(entry) {
+                Some(index) => {
+                    let pack = &PACKS[index];
+                    let timer = if pack.limit == 0 {
+                        "自由".to_owned()
+                    } else {
+                        format!("{} 秒", pack.limit)
+                    };
+                    let status = if active == Some(index) {
+                        "进行中"
+                    } else if w.done(entry) {
+                        "已完成"
+                    } else {
+                        ""
+                    };
+                    (
+                        pack.title,
+                        format!("{}  /  {} 站", timer, pack.steps.len()),
+                        status.to_owned(),
+                    )
+                }
+                None => {
+                    let status = if self.race.active {
+                        "进行中".to_owned()
+                    } else if let Some(best) = self.race.best {
+                        format!("最佳 {best:.2}s")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        "武理飞车",
+                        format!(
+                            "{} 圈计时  /  {} 条赛道  /  {} 个计时点",
+                            race::LAPS,
+                            race::TRACKS.len(),
+                            race::track(self.journal.workshop.track).gates.len()
+                        ),
+                        status,
+                    )
+                }
             };
-            let status = if active == Some(i) {
-                "进行中"
-            } else if w.done(i) {
-                "已完成"
-            } else {
-                ""
-            };
-            p.workshop_row(
-                f,
-                i % PAGE,
-                i == w.selected,
-                pack.title,
-                &format!("{}  /  {} 站", timer, pack.steps.len()),
-                status,
-            );
+            p.workshop_row(f, slot, entry == w.selected, title, &detail, &status);
         }
-        if PACKS.len() < PAGE {
+        if workshop::entries() < PAGE {
             let r = INVITE;
             p.rect(
                 r.x,
@@ -412,7 +462,7 @@ impl Game {
             text("邀请你来共创校园活动", 36., 349., 20., gold);
             text("点击查看共创邀请和投稿步骤", 36., 375., 17., white);
         }
-        if PACKS.len() > PAGE {
+        if workshop::entries() > PAGE {
             p.chip(f, PREV, "上一页", 0xb6cbda);
             p.chip(f, NEXT, "下一页", 0xb6cbda);
         } else {
@@ -429,7 +479,93 @@ impl Game {
             );
             text("活动进度仅限本轮", 34., 449., 16., sub);
         }
-        let pack = &PACKS[w.selected];
+        if workshop::pack_of(w.selected).is_none() {
+            let t = race::track(w.track);
+            text("武理飞车", 358., 110., 26., white);
+            text("内置活动  /  日常模式的南湖校区", 358., 142., 16., sub);
+            text("T 换赛道  ·  开局按 1 2 3 直选", 588., 110., 13., gold);
+            // Track picker: three circuits, the chosen one carries the accent.
+            for (i, track) in race::TRACKS.iter().enumerate() {
+                let r = TRACK_CHIPS[i];
+                let on = i == w.track;
+                p.rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    if on {
+                        0x2b7d72
+                    } else if r.contains(p.cursor()) {
+                        0x24506a
+                    } else {
+                        0x193246
+                    },
+                );
+                text(
+                    track.name,
+                    r.x + 12.,
+                    r.y + 24.,
+                    17.,
+                    if on { 0x0b1a29 } else { white },
+                );
+            }
+            text(t.blurb, 358., 216., 15., white);
+            for (i, gate) in t.gates.iter().enumerate().skip(w.preview * PAGE).take(PAGE) {
+                let y = 240. + (i % PAGE) as f32 * 40.;
+                p.rect(358., y, 456., 35., 0x193246);
+                p.rect(358., y, 44., 35., 0x204557);
+                text(&format!("{:02}", i + 1), 371., y + 24., 16., mint);
+                text(gate.name, 419., y + 24., 18., white);
+                if i == 0 {
+                    text("起点  /  三圈计时", 583., y + 24., 16., sub);
+                } else {
+                    let gap = gate.at.distance(t.gates[i - 1].at);
+                    text(&format!("{gap:.0} 米"), 583., y + 24., 17., sub);
+                }
+            }
+            let pages = t.gates.len().div_ceil(PAGE);
+            if pages > 1 {
+                text(
+                    &format!("计时点 {}/{}", w.preview + 1, pages),
+                    712.,
+                    216.,
+                    13.,
+                    gold,
+                );
+            }
+            let action = if self.race.active {
+                "重新开始比赛"
+            } else if self.race.best.is_some() {
+                "再跑一次"
+            } else {
+                "开始比赛"
+            };
+            p.chip(f, Rect::new(358., 406., 456., 48.), action, gold);
+            p.rect(24., 476., 798., 1., 0x365266);
+            if !controls::touch_screen() {
+                text(
+                    &format!(
+                        "{} / {}    共 {} 个作品",
+                        page + 1,
+                        workshop::entries().div_ceil(PAGE),
+                        workshop::entries()
+                    ),
+                    30.,
+                    511.,
+                    16.,
+                    sub,
+                );
+                text(
+                    "W A S D 驾驶  /  空格手刹  /  Shift 氮气  /  R 重新开始",
+                    358.,
+                    510.,
+                    11.,
+                    sub,
+                );
+            }
+            return;
+        }
+        let pack = &PACKS[workshop::pack_of(w.selected).unwrap()];
         text(pack.title, 358., 110., 26., white);
         text(
             &format!("@{}   v{}", pack.author, pack.version),
@@ -477,21 +613,20 @@ impl Game {
         };
         p.chip(f, Rect::new(358., 406., 456., 48.), action, gold);
         p.rect(24., 476., 798., 1., 0x365266);
-        if controls::touch_screen() {
-            return;
+        if !controls::touch_screen() {
+            text(
+                &format!(
+                    "{} / {}    共 {} 个作品",
+                    page + 1,
+                    workshop::entries().div_ceil(PAGE),
+                    workshop::entries()
+                ),
+                30.,
+                511.,
+                16.,
+                sub,
+            );
         }
-        text(
-            &format!(
-                "{} / {}    共 {} 个作品",
-                page + 1,
-                PACKS.len().div_ceil(PAGE),
-                PACKS.len()
-            ),
-            30.,
-            511.,
-            16.,
-            sub,
-        );
         text(pack.id, 358., 510., 11., sub);
     }
 }

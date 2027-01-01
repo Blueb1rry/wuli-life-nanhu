@@ -15,6 +15,7 @@ const server=http.createServer((req,res)=>{
 });
 const settings='nanhu.settings.v1',records='nanhu.records.v1';
 const cases=[
+  {id:'confirm',s:'328',r:'[0,0,0]',read:[328,0,0,0]},
   // A bad lap must not drop a medal and a valid trial on the next save.
   {id:'partial',s:'4295033160',r:'[1,null,9750]',read:[0,1,0,9750],save:['65864','[9,0,9750]']},
   {id:'denied',s:'360',r:'[3,6123,9750]',read:[0,0,0,0],save:['65896','[11,6123,9750]']},
@@ -80,6 +81,31 @@ async function run(browser,origin,test){
     console.log(id,'start',JSON.stringify(start));
     assert.deepEqual(start.raw,[s??null,r??null]);
     assert.deepEqual(start.writes,[]);
+    if(id==='confirm'){
+      const down=n=>Array(n).fill('ArrowDown');
+      const value=async()=>Number((await state()).raw[0]);
+      const title=()=>page.waitForSelector('#glcanvas[data-menu-page=title]',{timeout:4000});
+      await options();
+      await keys(...down(6),'ArrowRight');
+      const lite=328|(1<<14);
+      assert.equal(await value(),lite);
+      await keys('Enter');
+      assert.equal(await value(),lite,'Enter must not toggle graphics back');
+      await title();
+      // Focus returns to Settings. A second visit starts at the volume slider.
+      await keys('Enter','ArrowLeft','NumpadEnter');
+      assert.equal(await value(),lite-2,'keypad Enter must keep the adjusted volume');
+      await title();
+      await page.reload();await mode('menu');await wait(300);
+      assert.equal((await state()).read[0],lite-2);
+      await enter();await keys('Escape');await mode('menu');
+      await keys('ArrowDown','Enter',...down(7),'ArrowRight','Enter');
+      const capped=(lite-2)|(1<<16);
+      assert.equal(await value(),capped,'Enter must not advance FPS again');
+      await keys('Escape');await mode('playing');
+      await page.reload();await mode('menu');await wait(300);
+      assert.equal((await state()).read[0],capped);
+    }
     if(save){
       await options();await shot('settings');
       await keys(...Array(7).fill('ArrowDown'),'ArrowRight');await wait(320);

@@ -131,6 +131,14 @@ fn curve_road(s: &mut Scene, points: &[Vec2], width: f32) {
 }
 // Keep each main junction at a common node, including the narrower
 // library frontage and the western road between the sports grounds.
+/// Road network only, for checks that a route still follows real tarmac.
+#[cfg(test)]
+pub(crate) fn roads_only() -> Scene {
+    let mut s = Scene::render_only();
+    network(&mut s);
+    s
+}
+
 fn network(s: &mut Scene) {
     for x in [-80., 84.] {
         road(s, pt(x, -217.), pt(x, 87.), 12.);

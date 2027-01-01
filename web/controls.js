@@ -29,6 +29,7 @@
   }
   let mode = -1, eventActive = false, showingResult = false, drag = false, last = null, pending = false, serial = 0;
   let dx = 0, dy = 0, dragHeld = false, preferDrag = false, resumeLock = false;
+  let retryAfterRespawn = false;
   let effects, motor, wind, vocal;
   function stopVocal() {
     if (!vocal) return;
@@ -127,7 +128,16 @@
       setTimeout(() => fallback(id), 450);
     } catch { fallback(id); }
   }
+  // A denied lock falls back to dragging, but only V makes that a preference.
+  // A countdown can finish outside the browser's user-activation window.
+  function restoreLook() {
+    if (mode !== 1 || !active() || preferDrag || touch?.enabled || locked() || pending) return;
+    drag = false;
+    request();
+    updateCursor();
+  }
   function leave() {
+    retryAfterRespawn = false;
     stopMotor();
     stopWind();
     stopVocal();
@@ -164,7 +174,7 @@
     reset();
     if (locked()) {
       if (!pending || !active() || (mode >= 2 && !resumeLock)) return leave();
-      pending = drag = false;
+      retryAfterRespawn = pending = drag = false;
     }
     updateCursor();
   });
@@ -210,7 +220,15 @@
       return;
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
-    if (mode === 1 && e.code === 'KeyV' && !e.repeat && !pending) {
+    if (mode === 1 && !e.repeat && eventActive && (e.code === 'Enter' || e.code === 'KeyR')) {
+      restoreLook();
+    }
+    if (retryAfterRespawn && !e.repeat && /^(Key[WASD]|Space|Arrow\w+)$/.test(e.code)) {
+      retryAfterRespawn = false;
+      restoreLook();
+    }
+    if (mode === 1 && !eventActive && !showingResult && e.code === 'KeyV' && !e.repeat && !pending) {
+      retryAfterRespawn = false;
       reset();
       if (locked()) {
         preferDrag = drag = true;
@@ -231,7 +249,7 @@
     }
     if (e.code === 'Enter' && mode === 0) request();
     if ((e.code === 'KeyP' || e.code === 'BracketRight' || e.code === 'Backslash') && mode > 0 && mode !== 5 && music.paused) playSong(true);
-    if (/^(Key[WASDQEMHFCRTBVZXGLPKIJNYOU]|F1|F2|F3|F4|F5|F6|F8|Comma|Period|Backspace|Backslash|BracketLeft|BracketRight|Digit[0-9]|Space|Enter|Tab|Arrow\w+|Shift\w+|Minus|Equal)$/.test(e.code)) e.preventDefault();
+    if (/^(Key[WASDQEMHFCRTBVZXGLPKIJNYOU]|F1|F2|F3|F4|F5|F6|F8|Comma|Period|Backspace|Backslash|BracketLeft|BracketRight|Digit[0-9]|Space|Enter|NumpadEnter|Tab|Arrow\w+|Shift\w+|Minus|Equal)$/.test(e.code)) e.preventDefault();
   },true);
   miniquad_add_plugin({
     name:'nanhu', version:1, register_plugin({env}) {
@@ -828,14 +846,17 @@
       env.nanhu_status = () => !active() ? -1 : locked() && !drag ? 1 : drag || (pending && mode === 1) ? 2 : 0;
       env.nanhu_dx = () => {const x=dx; dx=0; return x;};
       env.nanhu_dy = () => {const y=dy; dy=0; return y;};
-      env.nanhu_event = active => {
-        eventActive = Boolean(active);
+      env.nanhu_event = ending => {
+        eventActive = Boolean(ending);
         reset();
+        retryAfterRespawn = !eventActive && mode === 1 && active() && !locked() && !preferDrag && !touch?.enabled;
+        if (retryAfterRespawn) restoreLook();
         updateCursor();
       };
       env.nanhu_mode = value => {
         if (graphicsLost) return;
         const prev = mode;
+        if (value === 5 || value === 7) eventActive = false;
         if (value >= 2 && prev < 2) resumeLock = locked() && !drag;
         if (mode === 5 && value !== 5) closeReader();
         mode = value;
@@ -980,14 +1001,14 @@
         fetch('https://app.liunianai.cn/api/v1/app/bootstrap?channel=stable', {
           headers: {
             'X-App-Package': 'cn.liunianai.wulilife.nanhu',
-            'X-App-Version-Code': '1850',
-            'X-App-Version-Name': '1.8.5',
+            'X-App-Version-Code': '1860',
+            'X-App-Version-Name': '1.8.6',
           },
         }).then(r => r.json()).then(json => {
           const data = json?.ok ? json.data : null;
           if (!data) { resetNotices(); updStatus = 6; return; }
           const u = data.update || {};
-          updVer = String(u.version_name || '1.8.5');
+          updVer = String(u.version_name || '1.8.6');
           updCode = Number(u.version_code || 0) >>> 0;
           updSizeKb = Math.round(Number(u.file_size || 0) / 1024) >>> 0;
           const rawUrl = String(u.download_url || '').trim();
@@ -995,7 +1016,7 @@
           setNotices(data.announcements);
           updChangelog = String(u.changelog || '').trim();
           updMaintMsg = String(data.maintenance?.message || data.config?.maintenance?.message || '').trim();
-          if ((u.has_update || updCode > 1850) && updVer) {
+          if ((u.has_update || updCode > 1860) && updVer) {
             updStatus = (u.is_forced || data.force_update) ? 4 : 3;
           } else if (data.maintenance?.enabled) {
             updStatus = 5;
@@ -1185,8 +1206,8 @@
         }
         const headers = {
           'X-App-Package':'cn.liunianai.wulilife.nanhu',
-          'X-App-Version-Code':'1850',
-          'X-App-Version-Name':'1.8.5',
+          'X-App-Version-Code':'1860',
+          'X-App-Version-Name':'1.8.6',
           'X-App-Channel':'stable',
           'Accept':'application/json',
           ...request.headers

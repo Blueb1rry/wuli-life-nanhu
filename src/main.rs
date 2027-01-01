@@ -37,6 +37,7 @@ mod overlay;
 #[cfg(not(target_arch = "wasm32"))]
 mod performance;
 mod persistence;
+mod race;
 mod wardrobe;
 use persistence::SaveState;
 mod residence;
@@ -274,6 +275,7 @@ enum PlayMode {
     #[default]
     Daily,
     Invasion,
+    Race,
 }
 impl PlayMode {
     fn label(self) -> &'static str {
@@ -281,6 +283,7 @@ impl PlayMode {
             Self::Sightseeing => "观赏模式",
             Self::Daily => "日常模式",
             Self::Invasion => "奶蛙入侵",
+            Self::Race => "武理飞车",
         }
     }
 }
@@ -343,6 +346,7 @@ struct Game {
     dodge_cooldown: f32,
     dodge_dir: Vec2,
     driving: bool,
+    race: race::Race,
     velocity: Vec2,
     h: f32,
     vy: f32,
@@ -432,6 +436,7 @@ impl Default for Game {
             dodge_cooldown: 0.,
             dodge_dir: Vec2::ZERO,
             driving: false,
+            race: Default::default(),
             velocity: Vec2::ZERO,
             h: 0.,
             vy: 0.,
@@ -751,6 +756,10 @@ impl Game {
         self.begin_vehicle_action(kind, entering);
     }
     fn tick(&mut self, dt: f32, scene: &Scene, input: &controls::Controls) {
+        if self.race.active {
+            self.tick_race(dt, scene, input);
+            return;
+        }
         if self.step_fall(dt) {
             return;
         }
@@ -2030,6 +2039,9 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
         return;
     }
     g.props.draw(s, cam.target.xz());
+    if g.race.active {
+        g.draw_race(s);
+    }
     if g.campus_npcs() {
         life::staff(s, cam);
     }
@@ -3247,6 +3259,10 @@ async fn main() {
                 if g.shared_pickup_available() {
                     g.prompt(&font);
                 }
+            }
+        } else if g.race.active {
+            if !hide {
+                race::hud(&g, &font);
             }
         } else {
             if controls.journal() || preview && (223..227).contains(&frame) {

@@ -244,6 +244,11 @@ impl Menu {
         self.page.row(i)
     }
 
+    // The last three Settings rows are buttons (guide, defaults, back).
+    fn on_setting_value(&self) -> bool {
+        self.page == Settings && self.selected < 10
+    }
+
     pub(crate) fn new() -> Self {
         let title = load_ttf_font_from_bytes(include_bytes!("../assets/title.ttf")).unwrap();
         Self {
@@ -339,6 +344,7 @@ impl Menu {
                     PlayMode::Sightseeing => 0,
                     PlayMode::Daily => 1,
                     PlayMode::Invasion => 2,
+                    PlayMode::Race => 1,
                 },
             ),
             Majors if self.from == Pause => self.change(Pause, 0),
@@ -591,6 +597,7 @@ impl Menu {
         {
             self.slider = Some(i);
         }
+        let enter = is_key_pressed(Enter) || is_key_pressed(KeyCode::KpEnter);
         if let Some(i) = self.slider {
             self.adjust(
                 i,
@@ -600,6 +607,10 @@ impl Menu {
                 controls,
                 music,
             );
+            // End a drag before the frame's settings sync reads the final value.
+            if enter {
+                self.back();
+            }
             return Action::Stay;
         }
         let tab = is_key_pressed(Tab);
@@ -766,21 +777,28 @@ impl Menu {
             self.glow = 0.;
         }
         self.glow = (self.glow + get_frame_time() * 6.).min(1.);
-        let confirm = is_key_pressed(Enter) || is_key_pressed(Space) || click && hit.is_some();
-        if self.page == Settings && (8..=9).contains(&self.selected) && (left || right || confirm) {
-            g.select_sky(self.selected == 9, left);
+        let activate = is_key_pressed(Space) || click && hit.is_some();
+        if self.on_setting_value() {
+            // Edits apply immediately. Enter confirms the current value, even
+            // when the last arrow press arrived in the same frame.
+            if left || right || activate {
+                if self.selected >= 8 {
+                    g.select_sky(self.selected == 9, left);
+                } else {
+                    let delta = if left || (click && pos.x < 350.) {
+                        -1
+                    } else {
+                        1
+                    };
+                    self.adjust(self.selected, delta, None, g, controls, music);
+                }
+            }
+            if enter {
+                self.back();
+            }
             return Action::Stay;
         }
-        if self.page == Settings && self.selected < 8 && (left || right || confirm) {
-            let delta = if left || (click && pos.x < 350.) {
-                -1
-            } else {
-                1
-            };
-            self.adjust(self.selected, delta, None, g, controls, music);
-            return Action::Stay;
-        }
-        if !confirm {
+        if !(enter || activate) {
             return Action::Stay;
         }
         match (self.page, self.selected) {
