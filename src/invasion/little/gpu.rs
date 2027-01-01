@@ -16,7 +16,7 @@ uniform vec4 SizeFlash;
 uniform vec4 Rotation;
 uniform vec4 LeftArm;
 uniform vec4 RightArm;
-uniform vec3 Skin;
+uniform vec4 Skin;
 varying vec3 v_pos;
 varying vec2 v_uv;
 varying vec4 v_col;
@@ -38,7 +38,8 @@ void main(){
     }
     v_pos=RootStep.xyz+rotateQ(Rotation,SizeFlash.xyz*p);
     v_n=rotateQ(Rotation,normalize(n/SizeFlash.xyz));
-    vec3 tint=weights.z==2.0?pigment*Skin:pigment;
+    vec3 tint=weights.z==2.0?pigment*Skin.rgb:pigment;
+    if(weights.z==1.0 && Skin.w>0.5) tint=vec3(1.0,0.035,0.015);
     v_col=vec4(floor(mix(tint,vec3(1.,0.94,0.78),SizeFlash.w)*255.)/255.,1.);
     v_uv=vec2(weights.z,0.);
     v_solid=1.;
@@ -120,7 +121,7 @@ struct Uniforms {
     size: [f32; 4],
     rotation: [f32; 4],
     arms: [[f32; 4]; 2],
-    skin: [f32; 3],
+    skin: [f32; 4],
     light: [f32; 3],
     eye: [f32; 3],
     flash: f32,
@@ -141,7 +142,7 @@ impl Swarm {
             UniformDesc::new("Rotation", Float4),
             UniformDesc::new("LeftArm", Float4),
             UniformDesc::new("RightArm", Float4),
-            UniformDesc::new("Skin", UniformType::Float3),
+            UniformDesc::new("Skin", UniformType::Float4),
             UniformDesc::new("LightDir", UniformType::Float3),
             UniformDesc::new("CamPos", UniformType::Float3),
             UniformDesc::new("HitFlash", Float1),
@@ -234,14 +235,14 @@ impl Swarm {
         ctx.begin_pass(pass, mq::PassAction::Nothing);
         ctx.apply_pipeline(&self.pipeline);
         for (f, level) in visible {
-            let pose = Hop::new(f);
+            let pose = raid.mini_pose(f);
             let params = Uniforms {
                 projection,
                 root: pose.origin.extend(pose.step).to_array(),
                 size: pose.size.extend(pose.flash).to_array(),
                 rotation: pose.rot.to_array(),
                 arms: pose.arms.map(|q| q.to_array()),
-                skin: pose.skin.to_array(),
+                skin: pose.skin.extend(if pose.fury { 1. } else { 0. }).to_array(),
                 light: sunlight.to_array(),
                 eye: cam.position.to_array(),
                 flash: 0.,

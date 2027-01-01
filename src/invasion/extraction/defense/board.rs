@@ -33,7 +33,15 @@ impl Defense {
                 } else {
                     560.
                 })
-            || (m.x > l.w - 265. && m.y < if self.cleared >= 20 { 258. } else { 225. })
+            || (m.x > l.w - 265.
+                && m.y
+                    < if self.repair_quote() > 0 {
+                        if self.cleared >= 20 { 304. } else { 254. }
+                    } else if self.cleared >= 20 {
+                        258.
+                    } else {
+                        225.
+                    })
             || m.y > l.h - 84.
     }
     pub(super) fn buttons(&self, l: Layout, touch: bool) -> Vec<(Rect, Action)> {
@@ -55,6 +63,10 @@ impl Defense {
         if self.cleared >= 20 {
             v.push((Rect::new(l.w - 238., 205., 205., 42.), Counter));
         }
+        if self.repair_quote() > 0 {
+            let y = if self.cleared >= 20 { 255. } else { 205. };
+            v.push((Rect::new(l.w - 238., y, 205., 42.), Repair));
+        }
         for i in 0..10 {
             v.push((
                 Rect::new(
@@ -72,10 +84,13 @@ impl Defense {
                 Focus(i),
             ));
         }
+        // Even at the minimum height the zoom pair starts 10 px below the
+        // combined counterattack and repair rows. Keep it fixed as towers heal.
+        let zoom_y = (l.h * 0.5).max(352.);
         v.extend([
             (Rect::new(l.w - 238., 139., 205., 50.), Start),
-            (Rect::new(l.w - 66., l.h * 0.5 - 45., 44., 42.), Zoom(true)),
-            (Rect::new(l.w - 66., l.h * 0.5 + 4., 44., 42.), Zoom(false)),
+            (Rect::new(l.w - 66., zoom_y - 45., 44., 42.), Zoom(true)),
+            (Rect::new(l.w - 66., zoom_y + 4., 44., 42.), Zoom(false)),
             (Rect::new(30., 504., 109., 42.), Rotate),
         ]);
         if self.plan.selected.is_some() {
@@ -187,7 +202,7 @@ impl Defense {
                 600.,
             );
             ui.center(
-                "本波奖励已入仓。建造和搜打撤共用余额，回收全额退款",
+                "本波奖励已入仓。建造和搜打撤共用余额，回收扣维修费",
                 x,
                 y + 166.,
                 16.,
@@ -237,7 +252,22 @@ impl Defense {
                     false,
                 );
             }
-            ui.line(HELP[kind], pt(32., 487.), 15., PAPER, 233., false);
+            if let Some(b) = selected.filter(|b| b.wear > 0.) {
+                ui.line(
+                    &format!(
+                        "耐久 {:.0}%    维修 {} 元",
+                        b.integrity() * 100.,
+                        b.repair_cost()
+                    ),
+                    pt(32., 487.),
+                    15.,
+                    SUN,
+                    233.,
+                    false,
+                );
+            } else {
+                ui.line(HELP[kind], pt(32., 487.), 15., PAPER, 233., false);
+            }
             if selected.is_none() {
                 ui.center(
                     if p.armed {
@@ -413,6 +443,7 @@ impl Defense {
                     ui.line(NAMES[k], pt(x + 11., y + 46.), 16., PAPER, w - 17., false);
                 }
                 _ => {
+                    let price;
                     let label = match action {
                         Cash => {
                             if p.confirm {
@@ -427,8 +458,23 @@ impl Defense {
                         Counter => "反攻博学主楼",
                         Rotate if touch => "旋转",
                         Rotate => "旋转   R",
-                        Upgrade => "升级",
-                        Sell => "回收",
+                        Upgrade => {
+                            price = format!("升级   {} 元", COST[p.kind]);
+                            &price
+                        }
+                        Sell => {
+                            price = format!("回收 +{}", self.towers[p.selected.unwrap()].refund());
+                            &price
+                        }
+                        Repair => {
+                            let scope = if p.selected.is_some() {
+                                "维修选中"
+                            } else {
+                                "全部维修"
+                            };
+                            price = format!("{scope}   {} 元", self.repair_quote());
+                            &price
+                        }
                         Move if p.moving => "移动中",
                         Move => "移动",
                         Deselect => "取消",
@@ -445,6 +491,8 @@ impl Defense {
                     let main = matches!(action, Start | Upgrade) || (action == Move && p.moving);
                     let bg = if main {
                         MINT
+                    } else if action == Repair {
+                        SUN
                     } else if action == Cash && p.confirm || action == Counter && p.confirm_counter
                     {
                         CORAL
@@ -455,23 +503,16 @@ impl Defense {
                     if hover {
                         ui.tile(x, y, w, h, 9., tint(PAPER, 0.18));
                     }
-                    let price;
-                    let label = if action == Upgrade {
-                        price = format!("升级   {} 元", COST[p.kind]);
-                        &price
-                    } else if action == Sell {
-                        let b = &self.towers[p.selected.unwrap()];
-                        price = format!("回收 +{}", COST[b.kind] * u32::from(b.level));
-                        &price
-                    } else {
-                        label
-                    };
                     ui.center(
                         label,
                         x + w * 0.5,
                         y + h * 0.5 + 6.,
                         if main { 19. } else { 16. },
-                        if main { NIGHT } else { PAPER },
+                        if main || action == Repair {
+                            NIGHT
+                        } else {
+                            PAPER
+                        },
                         w - 10.,
                     );
                 }
@@ -587,6 +628,16 @@ impl Defense {
             ui.tile(a.x - 17., a.y - 15., 34., 30., 8., c(NIGHT));
             ui.icon(ICON[b.kind], a.x - 13., a.y - 8., 16., color);
             ui.text(&b.level.to_string(), a.x + 4., a.y + 6., 14., color);
+            if b.wear > 0. {
+                ui.meter(
+                    a.x - 13.,
+                    a.y + 10.,
+                    26.,
+                    3.,
+                    b.integrity(),
+                    if b.integrity() < 0.4 { CORAL } else { SUN },
+                );
+            }
         };
         // Draw the active layer last, even when the upper tower hides it.
         for (i, b) in self.towers.iter().enumerate() {

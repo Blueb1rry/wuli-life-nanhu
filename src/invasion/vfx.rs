@@ -999,7 +999,7 @@ fn fill_mini_frogs_mesh(
     lite: bool,
 ) {
     for (mf, lod) in visible_minis(raid, cam_pos, forward, focal, lite) {
-        let pose = little::Hop::new(mf);
+        let pose = raid.mini_pose(mf);
         for part in little::parts(lod) {
             batch.reserve(part.vertices.len(), part.indices.len());
             let base = batch.vertices.len() as u16;
@@ -2514,14 +2514,14 @@ impl VfxAssets {
         let t = raid.time;
         let weapon_light = arsenal::lighting(raid, weather);
         let leader = raid.leader_rig();
-        let sculpt = leader.map(|(_, rig)| rig).or_else(|| raid.lookout());
+        let mut rooftop = (!raid.mother_airborne()).then(|| raid.lookout()).flatten();
+        let sculpt = leader.map(|(_, rig)| rig).or_else(|| rooftop.take());
         let draw_sculpt = sculpt.is_some() || !raid.extracting();
         let rig = sculpt.unwrap_or_else(|| raid.frog_rig());
         let cam_pos = cam.position;
         let cam_fwd = (cam.target - cam.position).normalize_or_zero();
         let cam_right = cam_fwd.cross(cam.up).try_normalize().unwrap_or(Vec3::X);
         let cam_up = cam_right.cross(cam_fwd).normalize_or_zero();
-        let enrage_f = if rig.enraged { 1.0f32 } else { 0.0f32 };
         let thermal = raid.ir_blend().clamp(0.0, 1.0);
         let mut scratch = self.scratch.borrow_mut();
 
@@ -2529,52 +2529,10 @@ impl VfxAssets {
         gl_use_material(&self.frog_skin_mat);
         self.frog_skin_mat.set_uniform("LightDir", sunlight);
         self.frog_skin_mat.set_uniform("CamPos", cam_pos);
-        self.frog_skin_mat.set_uniform("HitFlash", rig.hit_flash);
-        self.frog_skin_mat.set_uniform("Enrage", enrage_f);
-        self.frog_skin_mat.set_uniform("Thermal", thermal);
-        self.frog_skin_mat.set_uniform("ThermalRole", 0.0f32);
-        self.frog_skin_mat.set_uniform("Time", t);
-        let mut skin_batch = VfxBatch::with_reused(&mut scratch.general, Some(&self.boss_skin));
-        let head = rig.upper_point(vec3(0., 23.4, 0.));
         let height = cam
             .render_target
             .as_ref()
             .map_or_else(screen_height, |rt| rt.texture.height());
-        let units = 2. * (cam.fovy * 0.5).tan() / (height.max(1.) * rig.total_scale);
-        let detail = !lite && head.distance(cam_pos) * units < 0.115;
-        let world_to_local = Mat4::from_scale_rotation_translation(
-            Vec3::splat(rig.total_scale),
-            rig.yaw_quat() * rig.upper_rot_local(),
-            rig.upper_point(Vec3::ZERO),
-        )
-        .inverse();
-        let open = if rig.song.weight > 0. {
-            rig.song.mouth
-        } else if rig.laughing {
-            0.63 + 0.15 * rig.laugh_shudder
-        } else if rig.beam_fire {
-            0.69
-        } else if rig.beam_charge {
-            0.32
-        } else {
-            0.
-        };
-        let closed = if rig.blink || rig.staggered {
-            1.
-        } else {
-            rig.song.lids
-        };
-        self.frog_skin_mat
-            .set_uniform("Expression", rig.song.expression);
-        self.frog_skin_mat
-            .set_uniform("WorldToNaiwa", world_to_local);
-        self.frog_skin_mat.set_uniform(
-            "Portrait",
-            vec4(closed, open, units, if detail { 1. } else { 0. }),
-        );
-        // In the Web build skip CPU skinning and streaming the entire sculpture
-        // when even the animated bounds are outside the camera. Keep independent
-        // effects, reflections, and simulation active.
         let planes = cfg!(target_arch = "wasm32").then(|| crate::scenery::frustum_planes(cam));
         let visible_sphere = |center: Vec3, radius: f32| {
             planes.as_ref().is_none_or(|p| {
@@ -2582,22 +2540,69 @@ impl VfxAssets {
                     .all(|plane| plane.dot(center.extend(1.)) >= -radius)
             })
         };
-        if draw_sculpt && visible_sphere(rig.upper_point(Vec3::Y * 9.), 22. * rig.total_scale) {
-            if let Some(skin) = self.resident_skin.get_or_init(naiwa::web::Skin::new) {
-                skin.draw(
-                    cam,
-                    &rig,
-                    &self.boss_skin,
-                    world_to_local,
-                    vec4(closed, open, units, if detail { 1. } else { 0. }),
-                    thermal,
-                    sunlight,
-                );
+        // The leader and the rooftop commander share one resident skin.
+        // Keep the primary actor last for the separate expression FX below.
+        for rig in [rooftop.as_ref(), Some(&rig)].into_iter().flatten() {
+            self.frog_skin_mat.set_uniform("HitFlash", rig.hit_flash);
+            self.frog_skin_mat
+                .set_uniform("Enrage", if rig.enraged { 1.0f32 } else { 0. });
+            self.frog_skin_mat.set_uniform("Thermal", thermal);
+            self.frog_skin_mat.set_uniform("ThermalRole", 0.0f32);
+            self.frog_skin_mat.set_uniform("Time", t);
+            let mut skin_batch = VfxBatch::with_reused(&mut scratch.general, Some(&self.boss_skin));
+            let head = rig.upper_point(vec3(0., 23.4, 0.));
+            let units = 2. * (cam.fovy * 0.5).tan() / (height.max(1.) * rig.total_scale);
+            let detail = !lite && head.distance(cam_pos) * units < 0.115;
+            let world_to_local = Mat4::from_scale_rotation_translation(
+                Vec3::splat(rig.total_scale),
+                rig.yaw_quat() * rig.upper_rot_local(),
+                rig.upper_point(Vec3::ZERO),
+            )
+            .inverse();
+            let open = if rig.song.weight > 0. {
+                rig.song.mouth
+            } else if rig.laughing {
+                0.63 + 0.15 * rig.laugh_shudder
+            } else if rig.beam_fire {
+                0.69
+            } else if rig.beam_charge {
+                0.32
             } else {
-                fill_frog_skin_mesh(&mut skin_batch, &rig, detail);
+                0.
+            };
+            let closed = if rig.blink || rig.staggered {
+                1.
+            } else {
+                rig.song.lids
+            };
+            self.frog_skin_mat
+                .set_uniform("Expression", rig.song.expression);
+            self.frog_skin_mat
+                .set_uniform("WorldToNaiwa", world_to_local);
+            self.frog_skin_mat.set_uniform(
+                "Portrait",
+                vec4(closed, open, units, if detail { 1. } else { 0. }),
+            );
+            // In the Web build skip CPU skinning and streaming the entire sculpture
+            // when even the animated bounds are outside the camera. Keep independent
+            // effects, reflections, and simulation active.
+            if draw_sculpt && visible_sphere(rig.upper_point(Vec3::Y * 9.), 22. * rig.total_scale) {
+                if let Some(skin) = self.resident_skin.get_or_init(naiwa::web::Skin::new) {
+                    skin.draw(
+                        cam,
+                        rig,
+                        &self.boss_skin,
+                        world_to_local,
+                        vec4(closed, open, units, if detail { 1. } else { 0. }),
+                        thermal,
+                        sunlight,
+                    );
+                } else {
+                    fill_frog_skin_mesh(&mut skin_batch, rig, detail);
+                }
             }
+            skin_batch.return_to(&mut scratch.general);
         }
-        skin_batch.return_to(&mut scratch.general);
 
         // 1b. Little Naiwa uses its own solid eyes, smile and vertex colors.
         if !raid.mini_frogs().is_empty() {

@@ -33,7 +33,7 @@ pub(super) const HELP: [&str; 11] = [
     "朝箭头方向吹风，击退来敌",
     "范围停步，按 6 震退广场来敌",
     "周期花粉伤害，减速时加倍",
-    "拦下前排，耐久每波恢复",
+    "拦下前排，次数每波恢复",
     "试吃后停步并打断蓄力",
     "靠近时恢复生命并抢修馆藏",
     "送回前排，重装和首领免疫",
@@ -58,6 +58,9 @@ pub(in crate::invasion::extraction) struct Tower {
     pub(in crate::invasion::extraction) kind: usize,
     pub(in crate::invasion::extraction) p: Vec2,
     pub(in crate::invasion::extraction) level: u8,
+    // Absolute damage persists between waves, including when upgrading.
+    pub(super) wear: f32,
+    pub(super) beam_hit: bool,
     pub(super) yaw: f32,
     pub(super) flash: f32,
     pub(super) shot: Option<(u32, Vec2)>,
@@ -71,6 +74,8 @@ impl Tower {
             kind,
             p,
             level: 1,
+            wear: 0.,
+            beam_hit: false,
             yaw,
             flash: 0.,
             shot: None,
@@ -80,6 +85,7 @@ impl Tower {
         }
     }
     pub(super) fn reset(&mut self) {
+        self.beam_hit = false;
         self.flash = 0.;
         self.shot = None;
         self.reload = 0.;
@@ -109,7 +115,8 @@ impl Defense {
             .iter()
             .map(|b| i64::from(COST[b.kind]) * i64::from(b.level))
             .sum::<i64>();
-        i64::from(earnings) + i64::from(self.grants) * i64::from(GRANT) - invested
+        (i64::from(earnings) + i64::from(self.grants) * i64::from(GRANT) - invested)
+            .saturating_sub(self.sunk.min(i64::MAX as u64) as i64)
     }
     pub(super) fn max_level(&self) -> u8 {
         3 + self.bonuses[8]
@@ -151,9 +158,12 @@ impl Defense {
         for other in &self.towers {
             if b.p.distance_squared(other.p) < 18. * 18. {
                 kinds |= 1 << other.kind;
+                if kinds.count_ones() >= 3 {
+                    return true;
+                }
             }
         }
-        kinds.count_ones() >= 3
+        false
     }
     pub(super) fn operate(
         &mut self,
@@ -162,9 +172,16 @@ impl Defense {
         player: Vec2,
         life: &mut f32,
     ) -> Vec<(u32, f32)> {
+        // Airdrops cross the defenses in the air. Keep them out of ground
+        // targeting, including ricochets and one-use transport effects.
+        let mut airborne = Vec::new();
         for r in &mut self.runners {
             r.guard.tick(dt, self.relaxed);
+            if r.crew.airborne() {
+                airborne.push(r.id);
+            }
         }
+        let grounded = |f: &MiniFrog| !airborne.contains(&f.id);
         let mut hits = Vec::new();
         let mut hit = |r: &mut Runner, f: &MiniFrog, power, level| {
             let damage = r.tower_damage(power, level, f.max_hp, self.wave, self.relaxed);
@@ -203,7 +220,7 @@ impl Defense {
             }
             b.flash = (b.flash - dt).max(0.);
             if let Some((id, pos)) = &mut b.shot {
-                let target = actors.iter().find(|f| f.id == *id);
+                let target = actors.iter().find(|f| f.id == *id && grounded(f));
                 if let Some(target) = target {
                     *pos = target.pos;
                 }
@@ -216,7 +233,9 @@ impl Defense {
                     }
                     for f in actors
                         .iter()
-                        .filter(|f| f.id != *id && f.pos.distance_squared(*pos) < 81.)
+                        .filter(|f| {
+                            f.id != *id && f.pos.distance_squared(*pos) < 81. && grounded(f)
+                        })
                         .take(self.bonuses[1] as usize)
                     {
                         if let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) {
@@ -241,11 +260,15 @@ impl Defense {
                 continue;
             }
             if b.kind == 1 {
-                if let Some(f) = actors.iter().filter(|f| b.affects(f.pos)).min_by(|a, c| {
-                    a.pos
-                        .distance_squared(approach::GOAL)
-                        .total_cmp(&c.pos.distance_squared(approach::GOAL))
-                }) {
+                if let Some(f) = actors
+                    .iter()
+                    .filter(|f| b.affects(f.pos) && grounded(f))
+                    .min_by(|a, c| {
+                        a.pos
+                            .distance_squared(approach::GOAL)
+                            .total_cmp(&c.pos.distance_squared(approach::GOAL))
+                    })
+                {
                     b.shot = Some((f.id, f.pos));
                     b.flash = TRAVEL;
                     b.reload = 1.46 - 0.23 * lv;
@@ -253,7 +276,7 @@ impl Defense {
                 continue;
             }
             for f in actors.iter_mut() {
-                if !b.affects(f.pos) {
+                if !b.affects(f.pos) || !grounded(f) {
                     continue;
                 }
                 let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) else {

@@ -9,6 +9,10 @@ mod assault;
 mod board;
 mod checkpoint;
 mod command;
+mod crew;
+mod integrity;
+mod roof;
+use roof::{Roof, RoofPose};
 mod contacts;
 mod plan;
 mod routing;
@@ -36,6 +40,7 @@ pub(crate) enum Troop {
 
 #[derive(Default)]
 struct Runner {
+    crew: crew::Crew,
     lane: usize,
     slot: usize,
     capture: f32,
@@ -68,6 +73,8 @@ pub(super) struct Defense {
     pub(super) break_time: f32,
     pub(super) loot_time: f32,
     pub(super) cash: u32,
+    sunk: u64,
+    roof: Roof,
     grants: u32,
     pub(super) plan: plan::Plan,
     pub(super) towers: Vec<Tower>,
@@ -138,6 +145,8 @@ impl Defense {
             break_time: 0.,
             loot_time: 0.,
             cash: 0,
+            sunk: 0,
+            roof: Roof::default(),
             grants: 0,
             plan: Default::default(),
             towers: Vec::new(),
@@ -177,7 +186,12 @@ impl Defense {
                 t,
                 b.shot.map(|(_, p)| p),
             );
+            if self.break_time == 0. {
+                b.draw_integrity(s, pos, player);
+            }
         }
+        self.crew_fx(s, actors, t);
+        self.roof.draw(s, t);
         self.warning(s, actors, player, t);
         self.draw_command(s, t, actors, player);
     }
@@ -242,12 +256,13 @@ impl Defense {
     fn launch(&mut self) {
         self.break_time = 0.;
         self.plan.returning = false;
-        // The layout cannot change during a wave.
+        // Establish links at launch. Destruction can change them during combat.
         for i in 0..self.towers.len() {
             self.towers[i].linked = self.bonuses[3] > 0 && self.linked(i);
             self.towers[i].reset();
         }
         self.begin();
+        self.roof.start(self.wave, self.counter, self.relaxed);
     }
 }
 
@@ -304,6 +319,9 @@ impl Raid {
         let id = self.leader()?;
         let f = self.mini_frogs.iter().find(|f| f.id == id)?;
         let d = self.sortie.as_ref()?.defense.as_ref()?;
+        if self.mother_airborne() {
+            return self.lookout().map(|rig| (id, rig));
+        }
         let r = d.runners.iter().find(|r| r.id == id)?;
         let mut rig = self.frog_rig();
         let attack = r.windup > 0.;
@@ -462,6 +480,8 @@ impl Raid {
         let first = self.sortie.as_ref().unwrap().defense.as_ref().unwrap().wave == 1;
         if first {
             self.step_minions(dt, 1., cap);
+        } else {
+            self.step_roof(dt);
         }
         let s = self.sortie.as_mut().unwrap();
         let d = s.defense.as_mut().unwrap();
@@ -493,6 +513,11 @@ impl Raid {
         d.cooldown = (d.cooldown - dt).max(0.);
         d.pulse = (d.pulse - dt).max(0.);
         d.spawn(dt, &mut self.mini_frogs, &mut self.next_entity_id);
+        if d.roof.leaping() {
+            // Reserve the leader's roster slot immediately, but keep it
+            // out of ground combat throughout the jump.
+            return;
+        }
         d.check_lines(
             &self.mini_frogs,
             self.player,
@@ -564,6 +589,7 @@ impl Raid {
         // The final pickup for this frame has already been credited. Keep the
         // player in control until they are done, then pay the wave exactly once.
         // Ignore an Enter tap on the kill frame (e.g. an insertion skip).
+        d.roof.end_wave();
         if d.loot_time > 0. {
             d.loot_time = (d.loot_time - dt).max(0.);
             if !skip_loot && !s.loot.is_empty() && d.loot_time > 0. {

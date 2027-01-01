@@ -5,32 +5,8 @@ use super::*;
 pub(super) const COURT: Vec2 = Vec2::new(0., crate::boxue::COURT + 14.);
 pub(super) const SHIELD_RADIUS: f32 = 48.;
 
-impl Raid {
-    // Before the optional finale, an idle figure watches from the roof of
-    // the Boxue arch. Reuse the resident mesh slot on non-leader waves and
-    // keep this landmark out of hit tests, drops and the enemy count.
-    pub(in crate::invasion) fn lookout(&self) -> Option<frog::FrogRig> {
-        let d = self.sortie.as_ref()?.defense.as_ref()?;
-        if d.counter || d.break_time > 0. || self.finished() {
-            return None;
-        }
-        let mut rig = self.frog_rig();
-        rig.pos = pt(0., crate::boxue::SCREEN_Z - 3.);
-        rig.total_scale = 0.39;
-        let pivot = rig.scale_pivot();
-        rig.bob = 0.11 * (self.time * 1.5).sin();
-        rig.origin = pivot + Vec3::Y * ((28.36 - pivot.y) / rig.total_scale + rig.bob);
-        rig.yaw = 0.13 * (self.time * 0.47).sin();
-        rig.walk_weight = 0.;
-        rig.body_pitch = 0.12;
-        rig.hand_l = vec3(-9., 8., 3.);
-        rig.hand_r = vec3(9., 8., 3.);
-        rig.blink = self.time % 4.0 < 0.1;
-        rig.laughing = d.wave >= 10;
-        rig.enraged = d.wave >= 20;
-        Some(rig)
-    }
-}
+#[path = "roof_pose.rs"]
+mod roof_pose;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum Order {

@@ -16,6 +16,16 @@ struct SavedTower {
     pos: [f32; 2],
     yaw: f32,
     level: u8,
+    #[serde(default, skip_serializing_if = "untouched")]
+    wear: f32,
+}
+
+fn untouched(wear: &f32) -> bool {
+    *wear == 0.
+}
+
+fn unspent(sunk: &u64) -> bool {
+    *sunk == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +40,14 @@ struct Checkpoint {
     relaxed: bool,
     control: f32,
     grants: u32,
+    #[serde(default, skip_serializing_if = "unspent")]
+    sunk: u64,
+    // Only the disruption earned by the player carries over. Never restore
+    // an active cast, projectile or a pending sweep into a new wave.
+    #[serde(default, skip_serializing_if = "untouched")]
+    roof_out: f32,
+    #[serde(default, skip_serializing_if = "untouched")]
+    roof_stagger: f32,
     towers: Vec<SavedTower>,
     bonuses: [u8; 9],
     surge: Option<usize>,
@@ -87,6 +105,9 @@ impl Checkpoint {
             && self.life <= 100.
             && self.control > 0.
             && self.control <= 100.
+            && (0. ..=30.).contains(&self.roof_out)
+            && (0. ..=1.).contains(&self.roof_stagger)
+            && (self.wave >= 5 || (self.roof_out == 0. && self.roof_stagger == 0.))
             && (0. ..=MAX_ARMOR).contains(&self.armor)
             && (0. ..=1.0e9).contains(&self.time)
             && self.valid_loadout()
@@ -142,6 +163,7 @@ impl Checkpoint {
         for t in &self.towers {
             if t.kind >= works::COST.len()
                 || !(1..=3 + self.bonuses[8]).contains(&t.level)
+                || !(0. ..Tower::capacity(t.level)).contains(&t.wear)
                 || !t.yaw.is_finite()
                 || !in_world(t.pos)
             {
@@ -204,6 +226,9 @@ impl Game {
             relaxed: d.relaxed,
             control: d.hp,
             grants: d.grants,
+            sunk: d.sunk,
+            roof_out: d.roof.out,
+            roof_stagger: d.roof.stagger,
             towers: d
                 .towers
                 .iter()
@@ -212,6 +237,7 @@ impl Game {
                     pos: t.p.into(),
                     yaw: t.yaw,
                     level: t.level,
+                    wear: t.wear,
                 })
                 .collect(),
             bonuses: d.bonuses,
@@ -324,6 +350,9 @@ impl Game {
         d.relaxed = save.relaxed;
         d.hp = save.control;
         d.grants = save.grants;
+        d.sunk = save.sunk;
+        d.roof.out = save.roof_out;
+        d.roof.stagger = save.roof_stagger;
         d.bonuses = save.bonuses;
         d.surge = save.surge;
         d.extra = save.extra;
@@ -333,6 +362,7 @@ impl Game {
             .map(|t| {
                 let mut tower = Tower::new(t.kind, t.pos.into(), t.yaw);
                 tower.level = t.level;
+                tower.wear = t.wear;
                 tower
             })
             .collect();
@@ -583,6 +613,68 @@ mod tests {
         next.settle_bag();
         assert_eq!(next.extraction_bank, 13345);
         assert_eq!(next.store, stock);
+    }
+
+    #[test]
+    fn disruption_but_not_a_live_attack_carries_into_the_next_wave_after_resume() {
+        let mut g = planning_game();
+        run(&mut g).value = 9000;
+        g.raid.mini_frogs_defeated = 100;
+        for (out, stagger) in [(3.25, 0.), (0., 0.625)] {
+            let d = plan(&mut g);
+            d.wave = 5;
+            d.roof.out = out;
+            d.roof.stagger = stagger;
+            let raw = g.defense_snapshot().unwrap();
+            let mut bad = Checkpoint::read(&raw).unwrap();
+            bad.roof_out = 31.;
+            assert!(!bad.valid());
+            bad.roof_out = 0.;
+            bad.roof_stagger = -0.5;
+            assert!(!bad.valid());
+            let mut next = Game::default();
+            assert!(next.resume_defense(&raw));
+            let d = plan(&mut next);
+            d.launch();
+            assert_eq!((d.roof.out, d.roof.stagger), (out, stagger));
+            assert!(!d.roof.leaping());
+        }
+    }
+
+    #[test]
+    fn tower_damage_survives_resume_without_replaying_repairs() {
+        let mut g = planning_game();
+        let d = plan(&mut g);
+        let p = pt(0., -140.);
+        d.plan.choices = None;
+        d.place(1, p, 0.);
+        let old = g.defense_snapshot().unwrap();
+        assert!(!old.contains("wear") && !old.contains("sunk"));
+        let mut next = Game {
+            extraction_bank: 1000,
+            ..Default::default()
+        };
+        assert!(next.resume_defense(&old));
+        let d = plan(&mut next);
+        assert_eq!(d.towers[0].wear, 0.);
+        d.damage_works(p, 1., 50.);
+        d.command(plan::Action::Repair);
+        d.damage_works(p, 1., 45.);
+        assert_eq!(d.cash, 700);
+        let raw = next.defense_snapshot().unwrap();
+        let mut bad = Checkpoint::read(&raw).unwrap();
+        for wear in [-1., 100., f32::NAN] {
+            bad.towers[0].wear = wear;
+            assert!(!bad.valid());
+        }
+        g.extraction_bank = 620;
+        assert!(g.resume_defense(&raw));
+        let d = plan(&mut g);
+        assert_eq!((d.towers[0].wear, d.sunk, d.cash), (45., 300, 620));
+        d.plan.selected = Some(0);
+        d.command(plan::Action::Sell);
+        assert_eq!((d.sunk, d.cash), (570, 1350));
+        assert_eq!(d.net(2000), 1430);
     }
 
     #[test]

@@ -38,6 +38,12 @@ pub(super) struct Hall {
     visited: bool,
 }
 
+impl Hall {
+    pub(super) fn beam_hit(&self, a: Vec3, b: Vec3) -> Option<Vec3> {
+        first_box_hit(a, b, self.fixtures.iter().copied())
+    }
+}
+
 impl Sortie {
     pub(super) fn close_path_clear(&self, from: Vec2, to: Vec2, outdoor: Option<&Grid>) -> bool {
         // Patrol grids seal the entire podium outdoors and the doorway indoors.

@@ -686,7 +686,7 @@ impl Light {
                 proxies.reset_render(g.time);
                 for mf in g.raid.mini_frogs() {
                     if mf.pos.distance_squared(origin) < 34. * 34. {
-                        mf.shadow(&mut proxies);
+                        g.raid.mini_shadow(mf, &mut proxies);
                     }
                 }
                 proxies.draw();

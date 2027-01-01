@@ -1939,6 +1939,9 @@ impl Raid {
         self.traits_mask
     }
     pub(crate) fn terrain_speed_mult(&self) -> f32 {
+        if self.in_syrup() {
+            return 0.65;
+        }
         if (self.traits_mask & TRAIT_STADIUM) != 0 {
             1.22
         } else {
@@ -2539,7 +2542,7 @@ impl Raid {
         let imp = (self.impact - 1.0).max(0.) * 0.42;
         let rage = self.rage_fx * 0.24;
         let stagger = (self.stagger_timer - 2.5).max(0.) * 0.30;
-        let amp = (imp + rage + stagger).min(0.45);
+        let amp = (imp + rage + stagger + self.roof_shake()).min(0.45);
         let t = self.time;
         vec3((t * 34.).sin(), (t * 27.).sin(), 0.) * amp
     }
@@ -3103,11 +3106,12 @@ impl Raid {
         let pos = f.pos;
         let elite = f.elite;
         if dead {
+            let id = f.id;
             let floor = f.floor();
             self.mini_frogs.swap_remove(idx);
             self.mini_frogs_defeated += 1;
             if let Some(run) = &mut self.sortie {
-                run.drop_pack(pos, elite);
+                run.crew_reward(id, pos, elite);
                 self.hitmarker_crit = true;
             } else {
                 self.restore(student, pos);
@@ -3467,6 +3471,13 @@ impl Raid {
             best_p = hit;
         }
         let min_entity_t = ((chest - ray_o).dot(ray_d) + 0.2).max(0.4);
+        if let Some((hit, _)) = self
+            .roof_targets()
+            .first_hit(ray_o + ray_d * min_entity_t, ray_o + ray_d * best_t)
+        {
+            best_t = hit.distance(ray_o);
+            best_p = hit;
+        }
         let leader = self.leader_target();
         for mf in &self.mini_frogs {
             if best_t <= min_entity_t {
@@ -3478,7 +3489,7 @@ impl Raid {
             {
                 target.first_hit(from, to)
             } else {
-                little::Hop::new(mf).first_hit(from, to)
+                self.mini_pose(mf).first_hit(from, to)
             };
             if let Some(hit) = hit {
                 best_t = hit.distance(ray_o);
@@ -4799,6 +4810,7 @@ impl Raid {
         }
         // Advance ballistic projectiles, grenades, flames & rockets.
         enum HitEvent {
+            Roof(Vec3, FirearmKind, bool),
             Frog(Vec3, FirearmKind),
             Mini(u32, Vec3, FirearmKind),
             Student(u32, Vec3, FirearmKind),
@@ -4811,11 +4823,9 @@ impl Raid {
         let solo = self.extracting();
         let targets = naiwa::Targets::new(self);
         let leader = self.leader_target();
-        let minis: [Option<_>; extraction::ACTOR_CAP] = std::array::from_fn(|i| {
-            self.mini_frogs
-                .get(i)
-                .map(|mf| (mf.id, little::Hop::new(mf)))
-        });
+        let roof = self.roof_targets();
+        let minis: [Option<_>; extraction::ACTOR_CAP] =
+            std::array::from_fn(|i| self.mini_frogs.get(i).map(|mf| (mf.id, self.mini_pose(mf))));
         let students = &self.assimilated_students;
         let mut projs = std::mem::take(&mut self.firearm_projs);
         let sweep = |prev: Vec3, end: Vec3, kind: FirearmKind| {
@@ -4851,6 +4861,9 @@ impl Raid {
             // 3. Animated boss, including its active weak point.
             if let Some(q) = targets.first_hit(prev, end) {
                 offer(q, HitEvent::Frog(q, kind));
+            }
+            if let Some((q, ball)) = roof.first_hit(prev, end) {
+                offer(q, HitEvent::Roof(q, kind, ball));
             }
             if let Some(q) = self.hall_hit(prev, end) {
                 offer(q, HitEvent::Building(6, q, kind));
@@ -4942,13 +4955,15 @@ impl Raid {
         }
         for ev in hits {
             match ev {
-                HitEvent::Mini(_, _, k) | HitEvent::Student(_, _, k) | HitEvent::Frog(_, k) => {
-                    self.impact_audio(k, ImpactSound::Target)
-                }
+                HitEvent::Roof(_, k, _)
+                | HitEvent::Mini(_, _, k)
+                | HitEvent::Student(_, _, k)
+                | HitEvent::Frog(_, k) => self.impact_audio(k, ImpactSound::Target),
                 HitEvent::Building(_, _, k) => self.impact_audio(k, ImpactSound::Masonry),
                 HitEvent::Ground(_, k) => self.impact_audio(k, ImpactSound::Dirt),
             }
             match ev {
+                HitEvent::Roof(at, kind, ball) => self.shoot_roof(at, kind, ball),
                 // Earlier pellets can swap_remove a victim. Never transfer
                 // the rest of that volley to the replacement at its index.
                 HitEvent::Mini(id, at, kind) => {

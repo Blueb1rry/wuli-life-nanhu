@@ -300,6 +300,22 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
         return;
     }
     let (sniper, capture) = d.threat();
+    if let Some((cue, seconds, meter)) = d.roof_panel() {
+        let y = if capture > 0. || sniper || d.leader_panel(&r.mini_frogs, r.player).is_some() {
+            164.
+        } else {
+            113.
+        };
+        let left = mid - width * 0.5;
+        let line = if seconds > 0. {
+            format!("{cue}   {seconds:.1}s")
+        } else {
+            cue.to_owned()
+        };
+        ui.tile(left, y, width, 35., 9., tint(NIGHT, 0.94));
+        ui.center(&line, mid, y + 20., 15., SUN, width - 16.);
+        ui.meter(left + 10., y + 25., width - 20., 4., meter, SUN);
+    }
     if capture > 0. || sniper {
         let text = if sniper {
             "狙击蓄力   /   横移躲避".to_owned()

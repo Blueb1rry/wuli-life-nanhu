@@ -3185,8 +3185,12 @@ async fn main() {
                 hud(&g, &scene, &font);
             } else if g.mode == PlayMode::Invasion
                 && (fps_survey || matches!(frame / 2, 0 | 4 | 7))
-                && !std::env::args()
-                    .any(|a| matches!(a.as_str(), "--gait" | "--student" | "--frog-song"))
+                && !std::env::args().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--gait" | "--student" | "--frog-song" | "--roof-reel"
+                    )
+                })
             {
                 let vfx = invasion_vfx.get_or_insert_with(invasion::vfx::VfxAssets::new);
                 g.raid.hud_with_traits(

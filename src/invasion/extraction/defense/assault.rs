@@ -355,7 +355,7 @@ impl Defense {
                 continue;
             };
             r.recover = (r.recover - dt).max(0.);
-            if r.recoil > 0. || r.delay > 0. || f.hp <= 0. {
+            if r.crew.busy() || r.recoil > 0. || r.delay > 0. || f.hp <= 0. {
                 r.windup = 0.;
                 r.recover = 0.;
                 continue;
@@ -451,7 +451,13 @@ impl Defense {
         // Chaining stun and knockback must not turn an otherwise harmless
         // layout into an endless soft lock. Negative resolve is a brief,
         // visible immunity window. Slow fields still work during it.
+        let fury = self.roof.fury();
         for r in &mut self.runners {
+            if fury && r.troop == Troop::Heavy {
+                // Keep the ordinary blue resistance ring and preserve any
+                // longer immunity already earned by repeated interrupts.
+                r.resolve = r.resolve.min(-dt - 0.08);
+            }
             if r.resolve < 0. {
                 r.resolve = (r.resolve + dt).min(0.);
                 r.delay = 0.;
@@ -465,6 +471,7 @@ impl Defense {
                 r.resolve = (r.resolve - dt * 0.15).max(0.);
             }
         }
+        self.step_crew(actors, dt);
         let mut positions = [(Vec2::ZERO, 0, 0); ACTOR_CAP];
         for (i, f) in actors.iter_mut().enumerate() {
             let step = self
@@ -503,7 +510,11 @@ impl Defense {
             let pace = if self.counter && r.troop == Troop::Boss {
                 0.
             } else {
-                stride * r.pace_factor() * self.command.haste(f.pos, f.id)
+                stride
+                    * r.pace_factor()
+                    * self.command.haste(f.pos, f.id)
+                    * self.roof.flank(r.lane)
+                    * if fury { 1.3 } else { 1. }
             };
             let back = r.recoil.min(dt);
             let halted = r.delay > 0. || back > 0.;
@@ -511,6 +522,10 @@ impl Defense {
             r.slow = (r.slow - dt).max(0.);
             r.delay = (r.delay - dt).max(0.);
             r.heal_flash = (r.heal_flash - dt / HEAL_FLASH).max(0.);
+            if r.crew.busy() {
+                r.capture = 0.;
+                continue;
+            }
             if r.windup <= 0. && r.recover <= 0. {
                 let old = f.pos;
                 let distance = if back > 0. {
@@ -546,6 +561,10 @@ impl Defense {
                 f.hop_phase += dt * if moving { 8.3 * pace } else { 3.2 };
                 f.y = vault_height(&self.towers, f.pos)
                     + f.hop_phase.sin().abs() * if moving { 0.46 } else { 0.12 };
+            }
+            if self.roof.landed > 0.47 && r.troop != Troop::Boss && r.delay > 0. {
+                let u = (1.15 - self.roof.landed) / 0.68;
+                f.y += 7. * u * (1. - u);
             }
             if r.troop == Troop::Medic && !halted && f.hp > 0. {
                 r.heal_cd -= dt;
@@ -598,7 +617,7 @@ impl Runner {
     }
 }
 
-fn turn(f: &mut MiniFrog, direction: Vec2, dt: f32) {
+pub(super) fn turn(f: &mut MiniFrog, direction: Vec2, dt: f32) {
     if direction.length_squared() > 0.000001 {
         let a = (-direction.x).atan2(direction.y) - f.yaw;
         f.yaw += a.sin().atan2(a.cos()) * (1. - (-14. * dt).exp());

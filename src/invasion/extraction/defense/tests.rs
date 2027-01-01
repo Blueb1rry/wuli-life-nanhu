@@ -130,7 +130,8 @@ fn settled(mut g: Game, stock: Armory, won: bool, payout: u32) {
         - d.towers
             .iter()
             .map(|t| works::COST[t.kind] * u32::from(t.level))
-            .sum::<u32>();
+            .sum::<u32>()
+        - u32::try_from(d.sunk).unwrap();
     assert!(g.raid.finished());
     assert_eq!(g.extraction_bank, START);
     assert_eq!(g.store, stock);
@@ -391,6 +392,13 @@ fn infinite_waves_preserve_quick_build_and_allow_retirement_after_six() {
     assert_eq!(r.cleared_waves(), 6);
     assert_eq!((r.life, r.armor, run(r).kit.meds), (100., MAX_ARMOR, 5));
     assert_eq!(WEAPONS.map(|k| r.ammo[k.index()]), [724, 122]);
+    // A destroyed machine is a sunk expense, never a silent refund.
+    // Independently audit the five purchases against the bank, including
+    // the destroyed preset, without deriving expected spend from survivors.
+    let d = defense(r);
+    assert_eq!(d.sunk, 1000);
+    let purchases = 1000 + 2000 + 750 + 1000 + 750;
+    assert_eq!(r.bank(), START + 10500 + d.grants * 1000 - purchases);
     settled(g, stock, true, 10500);
 }
 

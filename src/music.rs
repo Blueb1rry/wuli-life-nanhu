@@ -388,6 +388,7 @@ fn laugh_samples(full: bool, gain: f32, muffled: bool) -> Vec<f32> {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DriveVoice {
+    Finale,
     Electric,
     Pedal,
     Rotor,
@@ -396,6 +397,8 @@ enum DriveVoice {
 fn drive_voice(g: &Game, inserting: bool) -> DriveVoice {
     if inserting {
         DriveVoice::Rotor
+    } else if g.mode == PlayMode::Invasion && g.raid.finale_music() {
+        DriveVoice::Finale
     } else if g.bike && g.borrowed.is_some_and(life::parking::Bike::pedal) {
         DriveVoice::Pedal
     } else {
@@ -525,6 +528,7 @@ fn engine_mix(g: &Game, gain: f32) -> (f32, f32) {
 
 // Five revolutions in 7/6 s match the four blades at 27 radians per second.
 // All tonal components complete whole cycles at the loop boundary.
+mod mother;
 fn rotor_loop() -> Vec<f32> {
     let count = (RATE * 7 / 6) as usize;
     let mut seed = 0x42bd74a1_u32;
@@ -828,6 +832,7 @@ impl Music {
         // through several contacts, including a shot on the final frame.
         let reload = g.raid.take_reload_sounds();
         let blade = g.raid.take_blade_sound();
+        let roof = g.raid.take_roof_sound();
         let bolt = if solo { g.raid.take_bolt_sound() } else { 0 };
         let sniper_cue = solo && matches!(hit_sfx, SNIPER_HIT | SNIPER_KILL | SNIPER_SURFACE);
         let laugh = std::mem::take(&mut g.raid.laugh_audio);
@@ -865,6 +870,16 @@ impl Music {
                 };
                 let (gain, speed) = rotor_mix(t, volume);
                 output.drive(gain, speed, rotor_loop);
+            } else if voice == DriveVoice::Finale {
+                output.drive(
+                    if paused || g.map || self.mix.muted {
+                        0.
+                    } else {
+                        self.mix.gain * 0.91
+                    },
+                    1.,
+                    mother::score,
+                );
             } else if engine {
                 let (gain, speed) = engine_mix(g, self.mix.gain);
                 output.drive(gain, speed, engine_loop);
@@ -883,7 +898,11 @@ impl Music {
             };
             output.vocal(vocal.map(|(t, g)| (t, g * (self.mix.gain * 2.65).min(0.66))));
             // Lower only the backing track. Leave weapons, footsteps and impact cues alone.
-            let target = vocal.map_or(0., |(_, g)| g * 0.84);
+            let target = if voice == DriveVoice::Finale {
+                1.
+            } else {
+                vocal.map_or(0., |(_, g)| g * 0.84)
+            };
             let ramp = get_frame_time().clamp(0., 0.1) * 3.;
             self.duck += (target - self.duck).clamp(-ramp, ramp);
             let backing = self.mix.gain * (1. - self.duck);
@@ -905,6 +924,9 @@ impl Music {
             );
             output.wind(self.wind_gain);
             if self.mix.gain > 0. && !g.map {
+                if roof != 0 {
+                    output.thump(mother::cue(roof, gain));
+                }
                 if blade != 0 {
                     output.thump(blade_cue(blade, gain));
                 }
