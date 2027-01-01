@@ -457,6 +457,72 @@ fn motor_mix(g: &Game, gain: f32) -> (f32, f32) {
     (volume, 0.34 + 0.74 * speed)
 }
 
+fn engine_loop() -> Vec<f32> {
+    // A four-cylinder loop with its harmonics lifted into the 200-1500 Hz band:
+    // the old buffer lived almost entirely below 200 Hz, which laptop speakers
+    // simply cannot reproduce, so the engine was inaudible over the music.
+    // Every tone completes whole cycles in the two second buffer, so the loop
+    // point stays silent even under pitch shifting.
+    let count = (RATE * 2) as usize;
+    let mut seed = 0x51ed_2193_u32;
+    let noise = (0..count)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as i32 as f32 / i32::MAX as f32
+        })
+        .collect::<Vec<_>>();
+    let (mut low, mut body) = (0., 0.);
+    let mut split = |x: f32| {
+        low += (x - low) * 0.16;
+        body += (low - body) * 0.045;
+        (low - body, body)
+    };
+    for &x in &noise[count - 512..] {
+        split(x);
+    }
+    let mut out = Vec::with_capacity(count);
+    for (i, x) in noise.iter().enumerate() {
+        let phase = TAU * i as f32 / count as f32;
+        // 45 firing events across the loop: ~1080 rpm at playback speed 1.
+        let fire = 45. * phase;
+        let pulse = (0.5 + 0.5 * fire.cos()).powi(2);
+        // Harmonics up to ~1 kHz so the note survives small speakers.
+        let tone = fire.sin()
+            + 0.62 * (2. * fire).sin()
+            + 0.5 * (3. * fire + 0.6 * phase.sin()).sin()
+            + 0.4 * (4. * fire).sin()
+            + 0.34 * (6. * fire).sin()
+            + 0.28 * (8. * fire + 0.4 * phase.cos()).sin()
+            + 0.22 * (12. * fire).sin()
+            + 0.16 * (18. * fire).sin();
+        let (rasp, rumble) = split(*x);
+        out.push(0.34 * pulse * tone + 0.22 * rasp + 0.24 * rumble + 0.1 * pulse * rasp);
+    }
+    // Normalise so raising the mid band did not change the headroom the mixer
+    // expects (the previous buffer peaked around 0.5).
+    let peak = out.iter().fold(0.0_f32, |p, s| p.max(s.abs())).max(1e-6);
+    let scale = 0.82 / peak;
+    for s in &mut out {
+        *s *= scale;
+    }
+    out
+}
+
+fn engine_mix(g: &Game, gain: f32) -> (f32, f32) {
+    if g.map || g.current_vehicle() != Some(VehicleKind::Car) {
+        return (0., 1.);
+    }
+    let speed = g.velocity.length();
+    let rev = (speed / race::BASE_TOP).min(1.2);
+    let throttle = g.suspension.throttle.abs().min(1.);
+    // The car sits well above the music bed: the shared mix gain is only ~0.08
+    // at the default volume, which left the engine inaudible under the bgm.
+    // Idle never drops out; throttle and speed add pitch and a little volume.
+    let base = (gain * 6.5).min(0.92);
+    let volume = base * (0.66 + 0.5 * throttle) * (0.7 + 0.3 * rev);
+    (volume, 0.62 + 1.05 * rev + 0.22 * throttle)
+}
+
 // Five revolutions in 7/6 s match the four blades at 27 radians per second.
 // All tonal components complete whole cycles at the loop boundary.
 fn rotor_loop() -> Vec<f32> {
@@ -651,6 +717,9 @@ pub struct Music {
     tried_output: bool,
     available: bool,
     drive_voice: DriveVoice,
+    /// The car engine loop shares the motor channel with the bike whirr, so the
+    /// buffer has to be restarted when the vehicle changes.
+    engine_active: bool,
     footsteps: footsteps::Tracker,
     wind_gain: f32,
     duck: f32,
@@ -667,6 +736,7 @@ impl Music {
         Self {
             available: output.is_some(),
             drive_voice: DriveVoice::Electric,
+            engine_active: false,
             footsteps: footsteps::Tracker::default(),
             wind_gain: 0.,
             duck: 0.,
@@ -712,6 +782,7 @@ impl Music {
     pub fn update(&mut self, g: &mut Game, scene: &Scene, paused: bool) {
         if !self.tried_output
             && (g.bike
+                || g.race.active
                 || g.firearms_mode()
                 || g.pursuit.is_some()
                 || footsteps::should_open(g, paused))
@@ -779,6 +850,12 @@ impl Music {
             if self.drive_voice != voice {
                 output.reset_drive();
                 self.drive_voice = voice;
+                self.engine_active = false;
+            }
+            let engine = insertion.is_none() && g.current_vehicle() == Some(VehicleKind::Car);
+            if self.engine_active != engine {
+                output.reset_drive();
+                self.engine_active = engine;
             }
             if let Some(t) = insertion {
                 let volume = if paused || g.map || self.mix.muted {
@@ -788,6 +865,9 @@ impl Music {
                 };
                 let (gain, speed) = rotor_mix(t, volume);
                 output.drive(gain, speed, rotor_loop);
+            } else if engine {
+                let (gain, speed) = engine_mix(g, self.mix.gain);
+                output.drive(gain, speed, engine_loop);
             } else {
                 let (gain, speed) = motor_mix(g, self.mix.gain);
                 if voice == DriveVoice::Pedal {
@@ -975,6 +1055,30 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0][..120] != pair[1][..120])
         );
+    }
+
+    #[test]
+    fn the_engine_loop_is_seamless_and_bounded() {
+        let pcm = engine_loop();
+        assert_eq!(pcm.len(), RATE as usize * 2);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        let peak = pcm.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+        assert!((0.12..0.95).contains(&peak), "peak {peak}");
+        // The buffer repeats forever, so the seam must not click.
+        let seam = (pcm[0] - pcm[pcm.len() - 1]).abs();
+        assert!(seam < 0.12, "loop seam {seam}");
+        // Brightness guard: the note has to cut through laptop speakers, so the
+        // buffer must go well above the ~200 Hz the old one was stuck below.
+        let crossings = pcm
+            .windows(2)
+            .filter(|w| (w[0] < 0.) != (w[1] < 0.))
+            .count();
+        let hz = crossings as f32 / 2.;
+        assert!(hz > 220., "engine loop is too dark: {hz} Hz average");
+        // Idle pulses keep the loop alive in the middle, not just at the ends.
+        let mid = &pcm[pcm.len() / 3..pcm.len() * 2 / 3];
+        let energy = mid.iter().map(|s| s * s).sum::<f32>() / mid.len() as f32;
+        assert!(energy > 0.002, "engine loop is too quiet: {energy}");
     }
 
     #[test]

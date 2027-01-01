@@ -11,6 +11,11 @@ impl Game {
     }
 
     pub fn toggle_view(&mut self) {
+        if self.race.active {
+            // The race is driven from the seat; a third-person view would clip the dash.
+            self.say("比赛中固定座舱视角".into());
+            return;
+        }
         let leaving_eyes = self.eye_view();
         let on_foot = !self.bike && !self.driving && !self.bird && !self.wildlife.watching;
         self.first_person = !leaving_eyes;
@@ -86,6 +91,14 @@ impl Game {
             fovy += seated * (0.055 + 0.085 * motion * traversal::ease(speed / 15.));
             if kind == VehicleKind::Car {
                 pitch -= wheel.pitch * 0.36 * motion;
+                if self.race.active {
+                    // Driver seat left of the centreline, slightly lower eyes and
+                    // a wider lens that opens up with speed.
+                    offset += forward.perp() * (-0.36 * seated);
+                    height -= 0.06 * seated;
+                    pitch += 0.012;
+                    fovy += seated * (0.10 + 0.16 * traversal::ease(speed / 34.));
+                }
             } else {
                 // The rider's elbows absorb more of the fork travel than the saddle.
                 let power = if kind == VehicleKind::Bike {

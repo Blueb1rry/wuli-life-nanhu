@@ -344,6 +344,7 @@ impl Menu {
                     PlayMode::Sightseeing => 0,
                     PlayMode::Daily => 1,
                     PlayMode::Invasion => 2,
+                    PlayMode::Race => 1,
                 },
             ),
             Majors if self.from == Pause => self.change(Pause, 0),

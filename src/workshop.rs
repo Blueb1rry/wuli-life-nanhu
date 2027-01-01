@@ -48,6 +48,15 @@ pub(crate) const CAMPUS: [(&str, Option<usize>); 3] = [
 
 pub(crate) static PACKS: &[Pack] = include!(concat!(env!("OUT_DIR"), "/workshop.rs"));
 
+/// The list shows every submitted pack, then the built-in race at the end.
+/// Existing packs keep their order and their saved indices.
+pub(crate) fn entries() -> usize {
+    PACKS.len() + 1
+}
+pub(crate) fn pack_of(entry: usize) -> Option<usize> {
+    (entry < PACKS.len()).then_some(entry)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Guide {
     Play,
@@ -89,6 +98,8 @@ pub(crate) struct Session {
     pub campus: Option<usize>,
     pub selected: usize,
     pub preview: usize,
+    /// Which campus circuit the race entry will start on.
+    pub track: usize,
     active: Option<Run>,
     completed: u64,
 }
@@ -136,22 +147,25 @@ impl Session {
             .map(|(pack, run)| pack.steps[run.index].place)
     }
     pub fn done(&self, i: usize) -> bool {
-        self.completed & (1u64 << i) != 0
+        pack_of(i).is_some_and(|p| self.completed & (1u64 << p) != 0)
     }
     pub fn stop(&mut self) {
         self.active = None;
     }
     pub fn select(&mut self, i: usize) {
-        self.selected = i % PACKS.len();
+        self.selected = i % entries();
         self.preview = 0;
     }
-    fn start(&mut self) {
+    /// Starts the selected pack. The race entry is launched by the host instead.
+    fn start(&mut self) -> Option<usize> {
+        let pack = pack_of(self.selected)?;
         self.active = Some(Run {
-            pack: self.selected,
+            pack,
             index: 0,
             held: 0.,
             elapsed: 0.,
         });
+        Some(pack)
     }
     fn advance(&mut self, o: Observation) -> Option<Event> {
         let run = self.active.as_mut()?;
@@ -214,8 +228,11 @@ impl Game {
         self.deliveries.tracking = None;
         self.dorm = None;
         self.path.clear();
-        self.journal.workshop.start();
-        let pack = &PACKS[self.journal.workshop.selected];
+        let Some(pack) = self.journal.workshop.start() else {
+            self.start_race();
+            return;
+        };
+        let pack = &PACKS[pack];
         self.say(format!(
             "{}  /  {}",
             pack.title, STOPS[pack.steps[0].place].0
@@ -322,7 +339,7 @@ mod tests {
         for (i, p) in PACKS.iter().enumerate() {
             let mut s = Session::default();
             s.select(i);
-            s.start();
+            assert_eq!(s.start(), Some(i));
             for (j, step) in p.steps.iter().enumerate() {
                 assert_eq!(s.target(), Some(step.place));
                 let event = sample(&mut s, f32::from(step.hold).max(0.01), true, step.travel);
@@ -340,7 +357,7 @@ mod tests {
             assert!(s.done(i));
             assert!(s.target().is_none());
             assert_eq!(sample(&mut s, 0.1, true, Travel::Walk), None);
-            s.start();
+            let _ = s.start();
             assert_eq!(s.current().unwrap().1.index, 0);
             s.stop();
             assert!(s.done(i));
@@ -351,7 +368,7 @@ mod tests {
     fn guide_navigation_preserves_selection_and_active_progress() {
         let mut s = Session::default();
         s.select(index("liunian520.campus"));
-        s.start();
+        let _ = s.start();
         sample(&mut s, 1., true, Travel::Walk);
         let other = index("liunian520.ride");
         s.select(other);
@@ -370,10 +387,24 @@ mod tests {
     }
 
     #[test]
+    fn race_is_the_last_entry_and_packs_keep_their_indices() {
+        assert_eq!(entries(), PACKS.len() + 1);
+        for i in 0..PACKS.len() {
+            assert_eq!(pack_of(i), Some(i));
+        }
+        assert_eq!(pack_of(PACKS.len()), None);
+        let mut s = Session::default();
+        s.select(PACKS.len());
+        assert_eq!(s.selected, PACKS.len());
+        assert_eq!(s.start(), None);
+        assert!(s.current().is_none());
+    }
+
+    #[test]
     fn hold_must_be_continuous_and_the_selected_card_does_not_change_the_run() {
         let mut s = Session::default();
         s.select(index("liunian520.campus"));
-        s.start();
+        let _ = s.start();
         s.select(index("liunian520.ride"));
         for (inside, motion) in [
             (false, Travel::Walk),
@@ -392,14 +423,14 @@ mod tests {
     fn timeout_and_cancellation_never_award_completion() {
         let mut s = Session::default();
         s.select(index("liunian520.ride"));
-        s.start();
+        let _ = s.start();
         assert_eq!(sample(&mut s, 180., true, Travel::Walk), None);
         assert_eq!(
             sample(&mut s, 0.1, true, Travel::Ride),
             Some(Event::Timeout)
         );
         assert_eq!(s.completed, 0);
-        s.start();
+        let _ = s.start();
         assert_eq!(sample(&mut s, 0.1, true, Travel::Ride), Some(Event::Next));
         s.stop();
         assert_eq!(s.completed, 0);

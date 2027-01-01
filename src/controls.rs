@@ -499,6 +499,7 @@ impl Controls {
                         self.mode = Mode::Map;
                         *hide = false;
                     } else if !(esc
+                        || g.race.active
                         || g.raid.extracting()
                         || g.event_active()
                         || g.wildlife.watching
@@ -507,12 +508,17 @@ impl Controls {
                             || (is_key_pressed(KeyCode::G) && g.can_ask_lecturer(scene)))
                     {
                         self.mode = Mode::Lesson(tutor::initial(g));
-                    } else if is_key_pressed(KeyCode::F2) && g.can_travel() && !g.trial {
+                    } else if is_key_pressed(KeyCode::F2)
+                        && g.can_travel()
+                        && !g.trial
+                        && !g.race.active
+                    {
                         g.journal.workshop.campus = None;
                         g.journal.workshop.browsing = g.journal.workshop.target().is_some();
                         self.mode = Mode::Journal;
                         *hide = false;
-                    } else if (m || is_key_pressed(KeyCode::L)) && g.can_travel() {
+                    } else if (m || is_key_pressed(KeyCode::L)) && g.can_travel() && !g.race.active
+                    {
                         g.wildlife.watching = false;
                         g.directory = is_key_pressed(KeyCode::L);
                         self.mode = if g.directory {
