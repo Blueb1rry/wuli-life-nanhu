@@ -51,6 +51,21 @@ fn clear_wave(r: &mut Raid) {
     tick(r, None);
 }
 
+fn skip_loot(r: &mut Raid) {
+    assert!(r.scavenging() && !r.planning());
+    let before = run(r).loot.len();
+    r.step_sortie(
+        0.016,
+        Input {
+            skip_loot: true,
+            ..Default::default()
+        },
+        100,
+    );
+    assert!(!r.scavenging() && r.planning());
+    assert_eq!(run(r).loot.len(), before);
+}
+
 // Start with a real campus, collision grids and an ordinary owned loadout.
 // Only the player's route and hit accuracy are scripted.
 fn capture(index: usize) -> (Game, Armory) {
@@ -61,7 +76,7 @@ fn capture(index: usize) -> (Game, Armory) {
     g.store.blade = 1;
     g.store.packs = [3, 2];
     let stock = g.store;
-    g.deploy_defense(index);
+    g.start_guard(index, false);
     assert!(g.raid.dropping() && g.raid.defending());
     g.step_insertion(0., &campus::world(), true);
     assert!(!g.raid.dropping());
@@ -89,11 +104,20 @@ fn capture(index: usize) -> (Game, Armory) {
     clear_wave(r);
     // Enemy elimination alone cannot start a defense from the square.
     assert!(!defense(r).visited);
+    assert!(!r.scavenging());
+    assert_eq!(r.cleared_waves(), 0);
     assert_eq!((defense(r).break_time, run(r).value), (0., 0));
     stand(r, approach::hub());
     tick(r, None);
     assert!(defense(r).visited);
-    assert_eq!((defense(r).break_time, defense(r).points), (BREAK, 6));
+    assert_eq!(defense(r).loot_time, LOOT_WINDOW);
+    assert_eq!(r.cleared_waves(), 1);
+    assert_eq!(r.defense_score().points(), 10000);
+    skip_loot(r);
+    assert_eq!(
+        (defense(r).break_time, defense(r).cash),
+        (BREAK, START + 500)
+    );
     assert_eq!((run(r).packs, run(r).value, r.bank()), (0, 500, START));
     assert_eq!((r.life, r.armor, run(r).kit.meds), (89., 46., 3));
     assert_eq!(WEAPONS.map(|k| r.ammo[k.index()]), [124, 22]);
@@ -101,18 +125,24 @@ fn capture(index: usize) -> (Game, Armory) {
 }
 
 fn settled(mut g: Game, stock: Armory, won: bool, payout: u32) {
+    let d = defense(&g.raid);
+    let total = START + payout + d.grants * 1000
+        - d.towers
+            .iter()
+            .map(|t| works::COST[t.kind] * u32::from(t.level))
+            .sum::<u32>();
     assert!(g.raid.finished());
     assert_eq!(g.extraction_bank, START);
     assert_eq!(g.store, stock);
     for _ in 0..2 {
         assert_eq!(g.raid.won(), won);
         assert_eq!(run(&g.raid).value, payout);
-        assert_eq!(g.raid.bank(), START + payout);
+        assert_eq!(g.raid.bank(), total);
         g.settle_bag();
-        assert_eq!(g.extraction_bank, START + payout);
+        assert_eq!(g.extraction_bank, total);
         assert_eq!(g.store, stock);
         g.raid.step_result(0.1);
-        g.raid.defense_progress();
+        g.raid.defense_progress(0.1, false);
         g.raid.finish_defense(!won);
     }
 }
@@ -129,6 +159,72 @@ fn launch(r: &mut Raid) {
     d.command(plan::Action::Start);
     assert!(d.plan.returning);
     r.plan_input(0.1);
+}
+
+#[test]
+fn optional_finale_requires_confirmation_freezes_score_and_requires_an_advance() {
+    let (mut g, _) = capture(1);
+    let r = &mut g.raid;
+    let d = planner(r);
+    d.pick(0);
+    d.command(plan::Action::Counter);
+    assert!(!d.plan.returning && !d.counter);
+    d.wave = 20;
+    d.cleared = 20;
+    d.command(plan::Action::Counter);
+    assert!(d.plan.confirm_counter && !d.plan.returning);
+    d.command(plan::Action::Counter);
+    assert!(d.counter && d.plan.returning);
+    r.plan_input(0.1);
+    tick(r, None);
+    let id = r.leader().unwrap();
+    assert_eq!(r.mini_frogs.iter().filter(|f| f.id == id).count(), 1);
+    let i = r.mini_frogs.iter().position(|f| f.id == id).unwrap();
+    assert_eq!(r.mini_frogs[i].pos, command::COURT);
+    let score = r.defense_score().points();
+    let hp = r.mini_frogs[i].hp;
+    assert!(!r.damage_mini_frog(i, 10000.));
+    assert_eq!(r.mini_frogs[i].hp, hp);
+    stand(r, command::COURT + pt(0., 32.));
+    let body = r.leader_rig().unwrap().1.upper_point(vec3(0., 12.6, 0.));
+    let eye = xyz(r.player, r.player_eye_h);
+    let forward = (body - eye).normalize();
+    let live = LivePlayer {
+        pos: r.player,
+        h: r.player_h,
+        eye_h: eye.y,
+        first_person: true,
+        cam_pos: eye,
+        cam_fwd: forward,
+        cam_right: forward.cross(Vec3::Y).normalize(),
+        cam_up: Vec3::Y,
+        ..Default::default()
+    };
+    r.select_sortie_weapon(Some(1), false);
+    r.ads = 1.;
+    r.firearm_cd = 0.;
+    let world = campus::world();
+    for frame in 0..16 {
+        r.advance_with_player(
+            1. / 60.,
+            Input {
+                fire: frame == 0,
+                ..Default::default()
+            },
+            &world.walls,
+            false,
+            Some(live),
+        );
+    }
+    assert!(
+        r.mini_frogs[i].hp < hp,
+        "a scoped shot must hit the visible torso"
+    );
+    assert!(r.damage_mini_frog(i, 10000.));
+    r.defense_progress(0.01, false);
+    assert!(r.finished() && r.won());
+    assert_eq!(score, r.defense_score().points());
+    assert_eq!(r.cleared_waves(), 20);
 }
 
 #[test]
@@ -189,6 +285,18 @@ fn defense_loss_counts_partial_kills_once_and_retry_resets_them() {
 }
 
 #[test]
+fn continuous_runs_keep_the_ranked_result_if_local_storage_is_unavailable() {
+    let (mut g, _) = capture(1);
+    g.guard.unavailable = true;
+    g.raid.finish_defense(true);
+    g.lb.board = leaderboard::BoardKey::CampusTrial;
+    g.settle_bag();
+    assert_eq!(g.lb.board, leaderboard::BoardKey::LibraryDefense);
+    assert_eq!(g.lb.defense_best, 1);
+    assert_eq!(g.guard.history[0].points, Some(10000));
+}
+
+#[test]
 fn infinite_waves_preserve_quick_build_and_allow_retirement_after_six() {
     let (mut g, stock) = capture(1);
     let r = &mut g.raid;
@@ -200,9 +308,9 @@ fn infinite_waves_preserve_quick_build_and_allow_retirement_after_six() {
         }
         assert_eq!(defense(r).break_time, BREAK);
         let d = planner(r);
-        let budget = d.points;
+        let budget = d.cash;
         d.quick(slot);
-        assert_eq!(d.points, budget - [4, 8, 3][slot]);
+        assert_eq!(d.cash, budget - [1000, 2000, 750][slot]);
         assert_eq!(r.equipped_firearm, weapon);
         launch(r);
         assert_eq!(defense(r).wave, wave);
@@ -264,6 +372,12 @@ fn infinite_waves_preserve_quick_build_and_allow_retirement_after_six() {
         assert_eq!(spawned, Defense::count_for(wave));
         assert_eq!(bosses, usize::from(wave == 5));
         tick(r, None);
+        assert_eq!(r.cleared_waves(), wave);
+        let at_clear = r.defense_score();
+        assert_eq!(at_clear.flawless, wave - 1);
+        assert_eq!(at_clear.wave_kills, 0);
+        skip_loot(r);
+        assert_eq!(r.defense_score(), at_clear);
         assert_eq!(run(r).packs, 0);
         assert_eq!(run(r).value, 250 * wave * (wave + 1));
         assert!(!r.finished());
@@ -274,6 +388,7 @@ fn infinite_waves_preserve_quick_build_and_allow_retirement_after_six() {
     assert!(planner(r).command(plan::Action::Cash));
     r.finish_defense(true);
     assert_eq!(defense(r).score(r.mini_frogs_defeated).points(), 60099);
+    assert_eq!(r.cleared_waves(), 6);
     assert_eq!((r.life, r.armor, run(r).kit.meds), (100., MAX_ARMOR, 5));
     assert_eq!(WEAPONS.map(|k| r.ammo[k.index()]), [724, 122]);
     settled(g, stock, true, 10500);
@@ -318,6 +433,7 @@ fn medic_stays_with_armor_and_stops_healing_when_pushed_or_defeated() {
     launch(r);
     until(r, |r| defense(r).wave == 2 && defense(r).pending == 0);
     clear_wave(r);
+    skip_loot(r);
     launch(r);
     until(r, |r| defense(r).wave == 3 && defense(r).pending == 0);
 
@@ -387,6 +503,7 @@ fn unguarded_runners_reach_the_collection_and_win_on_their_own() {
     launch(r);
     until(r, Raid::finished);
     assert!(r.life > 0.);
+    assert_eq!(r.cleared_waves(), 1);
     assert_eq!((defense(r).wave, defense(r).hp), (2, 0.));
     assert!(defense(r).breached);
     assert_eq!(defense(r).score(r.mini_frogs_defeated).points(), 10000);
@@ -486,6 +603,52 @@ fn recharging_early_does_not_replace_a_flying_book() {
 }
 
 #[test]
+fn reload_freezes_during_planning_and_resume_keeps_only_real_ammo() {
+    let (mut g, stock) = capture(1);
+    let k = WEAPONS[1];
+    let r = &mut g.raid;
+    r.select_sortie_weapon(Some(1), false);
+    // Freeze an in-progress reload as if the scavenging window just ended.
+    r.magazine.preserve_loaded(k, 0);
+    let total = r.ammo[k.index()];
+    assert!(r.magazine.after_shot(k, total));
+    assert!(!r.magazine.advance(Some(k), total, 1.11, false));
+    let _ = r.take_reload_sounds().count();
+    r.step_sortie(2.5, Input::default(), 100);
+    assert_eq!(r.reload_motion().unwrap().elapsed, 1.11);
+    assert_eq!(r.take_reload_sounds().count(), 0);
+    assert_eq!(r.round_counts(k), (0, 22));
+    let encoded = g.defense_snapshot().unwrap();
+    let mut next = Game {
+        extraction_bank: START + 500,
+        ..Default::default()
+    };
+    assert!(next.resume_defense(&encoded));
+    let r = &mut next.raid;
+    assert_eq!(r.round_counts(k), (0, 22));
+    assert!(r.reload_motion().is_none());
+    launch(r);
+    // Resuming restores the overhead camera. No weapon time may elapse
+    // until the same return transition as a normal wave has finished.
+    assert!(r.planning());
+    r.step_sortie(0.02, Input::default(), 100);
+    assert!(r.reload_motion().is_none());
+    for _ in 0..5 {
+        r.plan_input(0.1);
+    }
+    assert!(!r.planning());
+    r.step_sortie(0.02, Input::default(), 100);
+    assert!(!r.reload_motion().unwrap().casing);
+    r.step_sortie(0.3, Input::default(), 100);
+    r.finish_defense(false);
+    assert!(r.reload_motion().is_none());
+    assert_eq!(r.take_reload_sounds().count(), 0);
+    assert_eq!(r.round_counts(k), (0, 22));
+    assert_eq!(g.store, stock);
+    assert_eq!(next.extraction_bank, START + 500);
+}
+
+#[test]
 fn packs_extend_reserves_without_refilling_the_magazine_or_the_store() {
     let (mut g, stock) = capture(1);
     let r = &mut g.raid;
@@ -544,6 +707,246 @@ fn empty_mags_still_need_reload_and_packs_only_supply_carried_guns() {
     assert_eq!(r.round_counts(main), (0, 30));
     assert!(!r.magazine.advance(Some(main), 30, 0.1, false));
     assert!(r.magazine.reloading());
-    assert!(r.magazine.advance(Some(main), 30, 1., false));
+    assert!(!r.magazine.advance(Some(main), 30, 1.89, false));
+    assert_eq!(r.round_counts(main), (0, 30));
+    assert!(r.magazine.advance(Some(main), 30, 0.01, false));
     assert_eq!(r.round_counts(main), (30, 0));
+}
+
+#[test]
+fn moving_during_cleanup_sweeps_ten_metres_without_collecting_supplies_or_duplicates() {
+    let (mut g, _) = capture(1);
+    let r = &mut g.raid;
+    launch(r);
+    let p = approach::hub();
+    stand(r, p);
+    let s = r.sortie.as_mut().unwrap();
+    s.loot.clear();
+    s.drop_pack(p + pt(0., 3.8), false);
+    s.drop_pack(p + pt(0., 8.), true);
+    s.drop_pack(p + pt(0., 10.4), false);
+    s.loot.push(Loot {
+        pos: p + pt(0., 3.),
+        kind: Kind::Supply,
+    });
+    r.speed = 5.;
+    r.collect_sortie();
+    assert_eq!(run(r).packs, 1);
+    planner(r).loot_time = 10.;
+    r.collect_sortie();
+    r.collect_sortie();
+    assert_eq!((run(r).packs, run(r).loot.len()), (2, 2));
+    assert!(run(r).loot.iter().any(|pack| pack.kind == Kind::Supply));
+}
+
+#[test]
+fn packed_loot_keeps_recent_drops_when_old_ones_are_collected() {
+    let (mut g, _) = capture(1);
+    let r = &mut g.raid;
+    launch(r);
+    let a = approach::hub();
+    let b = a + pt(0., 5.);
+    let c = a + pt(0., 10.);
+    stand(r, a);
+    let s = r.sortie.as_mut().unwrap();
+    s.loot.clear();
+    s.drop_pack(a, false);
+    for _ in 0..78 {
+        s.drop_pack(b, false);
+    }
+    s.drop_pack(c, true);
+    r.collect_sortie();
+    assert_eq!(run(r).packs, 1);
+    let s = r.sortie.as_mut().unwrap();
+    s.drop_pack(b, false);
+    s.drop_pack(b, false);
+    assert_eq!(s.loot.len(), 80);
+    stand(r, c);
+    let cash = defense(r).cash;
+    r.collect_sortie();
+    assert_eq!(defense(r).cash, cash + 1500);
+    stand(r, b);
+    r.collect_sortie();
+    r.collect_sortie();
+    assert!(run(r).loot.is_empty());
+    assert_eq!(run(r).packs, 81);
+    assert_eq!(defense(r).cash, cash + 1500 + 79 * 500);
+}
+
+#[test]
+fn packed_loot_at_either_stair_foot_is_collected_once_in_a_single_tick() {
+    let mut g = Game::default();
+    g.deploy_defense(0);
+    g.step_insertion(0., &campus::world(), true);
+    let r = &mut g.raid;
+    for side in [-1., 1.] {
+        // A pile at the bottom seam is still on the plaza, just inside
+        // the padding of the broad navigation wall around the steps.
+        let p = library::CENTER + pt(side * library::NORTH_STAIR_X, -library::STAIR_END - 0.02);
+        stand(r, p - Vec2::Y);
+        let cash = defense(r).cash;
+        let packs = run(r).packs;
+        let [main, sniper] = WEAPONS.map(|k| r.ammo[k.index()]);
+        for i in 0..80 {
+            r.sortie.as_mut().unwrap().drop_pack(p, i % 2 == 0);
+        }
+        tick(r, None);
+        assert!(run(r).loot.is_empty(), "pile left at {p:?}");
+        tick(r, None);
+        assert_eq!(run(r).packs, packs + 80);
+        assert_eq!(defense(r).cash, cash + 80_000);
+        assert_eq!(
+            WEAPONS.map(|k| r.ammo[k.index()]),
+            [main + 4800, sniper + 480]
+        );
+    }
+}
+
+#[test]
+fn both_north_routes_allow_pickups_on_steps_on_the_deck_and_through_open_doors() {
+    let mut g = Game::default();
+    g.deploy_defense(0);
+    g.step_insertion(0., &campus::world(), true);
+    let r = &mut g.raid;
+    assert!(r.mini_walls.is_some() && run(r).hall.is_some());
+    for lane in 0..2 {
+        let mut p = approach::spawn(lane, 4);
+        let mut step = 0;
+        let mut covered = [false; 3];
+        for _ in 0..400 {
+            let previous = p;
+            if approach::advance(&mut p, lane, 4, &mut step, 1.) {
+                break;
+            }
+            if p.y < library::CENTER.y - library::STAIR_END {
+                continue;
+            }
+            let q = if approach::stair_height(p).is_some() {
+                covered[0] = true;
+                p + Vec2::X * 0.6 // Stay on this tread.
+            } else if floor(p) == library::DECK && floor(previous) == library::DECK {
+                covered[1] |= !hall::inside(p);
+                covered[2] |= hall::inside(p) != hall::inside(previous);
+                previous
+            } else {
+                continue;
+            };
+            let cash = defense(r).cash;
+            let [main, sniper] = WEAPONS.map(|k| r.ammo[k.index()]);
+            for (player, pack, rare) in [(p, q, false), (q, p, true)] {
+                stand(r, player);
+                assert_eq!(r.player_h, floor(pack));
+                r.sortie.as_mut().unwrap().drop_pack(pack, rare);
+                r.collect_sortie();
+                assert!(
+                    run(r).loot.is_empty(),
+                    "blocked pickup {player:?} to {pack:?}"
+                );
+            }
+            assert_eq!(defense(r).cash, cash + 2000);
+            assert_eq!(
+                WEAPONS.map(|k| r.ammo[k.index()]),
+                [main + 120, sniper + 12]
+            );
+        }
+        assert_eq!(covered, [true; 3], "lane {lane}");
+    }
+}
+
+#[test]
+fn scavenge_keeps_pickups_active_and_last_pack_opens_planning() {
+    let (mut g, stock) = capture(1);
+    let r = &mut g.raid;
+    launch(r);
+    assert_eq!(r.cleared_waves(), 1);
+    planner(r).pending = 0;
+    let p = approach::hub();
+    let a = p + pt(0., 5.);
+    let b = p + pt(0., 12.);
+    let s = r.sortie.as_mut().unwrap();
+    s.loot.clear();
+    s.drop_pack(a, false);
+    s.drop_pack(b, true);
+    tick(r, None);
+    assert_eq!(defense(r).loot_time, 20.);
+    assert_eq!(r.cleared_waves(), 2);
+    assert!(!r.planning());
+    stand(r, a);
+    tick(r, None);
+    assert_eq!((run(r).packs, run(r).value), (1, 1000));
+    assert_eq!(WEAPONS.map(|k| r.ammo[k.index()]), [154, 25]);
+    assert!(r.scavenging());
+    stand(r, b);
+    tick(r, None);
+    assert!(r.planning() && !r.scavenging());
+    assert_eq!((run(r).packs, run(r).value), (2, 3500));
+    assert_eq!(WEAPONS.map(|k| r.ammo[k.index()]), [364, 54]);
+    tick(r, None);
+    r.finish_defense(true);
+    settled(g, stock, true, 3500);
+}
+
+#[test]
+fn scavenge_times_out_once_with_unclaimed_packs_and_no_empty_delay() {
+    let (mut g, _) = capture(0);
+    let r = &mut g.raid;
+    launch(r);
+    planner(r).pending = 0;
+    let count = run(r).loot.len();
+    assert!(count > 0);
+    tick(r, None);
+    for _ in 0..199 {
+        tick(r, None);
+    }
+    assert!(r.scavenging() && r.mini_frogs.is_empty());
+    assert_eq!(run(r).value, 500);
+    tick(r, None);
+    assert!(r.planning());
+    assert_eq!(run(r).loot.len(), count);
+    assert_eq!(run(r).value, 1500);
+    launch(r);
+    planner(r).pending = 0;
+    r.sortie.as_mut().unwrap().loot.clear();
+    tick(r, None);
+    assert!(r.planning() && !r.scavenging());
+    assert_eq!(run(r).value, 3000);
+}
+
+#[test]
+fn actual_clear_deposits_before_retiring_and_resume_uses_the_shop_balance() {
+    let (mut g, stock) = capture(0);
+    g.p = g.raid.player;
+    g.h = g.raid.player_h;
+    planner(&mut g.raid).plan.choices = Some([6, 1, 4]);
+    g.sync_guard(0.);
+    assert_eq!(g.guard.wave, Some(1));
+    assert_eq!(g.extraction_bank, START + 500);
+    g.sync_guard(1.);
+    assert_eq!(g.extraction_bank, START + 500);
+    planner(&mut g.raid).pick(0);
+    g.guard_changed();
+    g.sync_guard(2.);
+    assert_eq!(g.extraction_bank, START + 1500);
+    planner(&mut g.raid).quick(1);
+    g.guard_changed();
+    g.sync_guard(3.);
+    assert_eq!(g.extraction_bank, START - 500);
+    g.extraction_bank -= 250;
+    assert!(g.continue_guard());
+    assert_eq!(defense(&g.raid).towers.len(), 2);
+    assert_eq!(g.raid.defense_wallet(), Some(START - 750));
+    g.sync_guard(4.);
+    g.lb.board = leaderboard::BoardKey::CampusTrial;
+    g.raid.finish_defense(true);
+    g.settle_bag();
+    g.settle_bag();
+    // This score spans sessions and has no continuous server timing receipt.
+    assert_eq!(g.raid.defense_score().points(), 10000);
+    assert_eq!(g.lb.board, leaderboard::BoardKey::CampusTrial);
+    assert_eq!(g.extraction_bank, START - 750);
+    assert_eq!(g.store, stock);
+    assert_eq!(g.guard.wave, None);
+    assert_eq!(g.guard.history.len(), 1);
+    assert!(g.guard.history[0].resumed);
+    assert!(!g.continue_guard());
 }

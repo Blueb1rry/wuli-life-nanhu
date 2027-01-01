@@ -31,6 +31,7 @@ impl Body<'_> {
         let sides = corners(0.);
         let unit = self.unit;
         let center = self.point(p);
+        let surface = self.finish_tag(color);
         let r = self.r;
         for i in 0..8 {
             let d = sides[(i + 1) % 8] - sides[i];
@@ -50,7 +51,12 @@ impl Body<'_> {
                     0.
                 };
                 let col = color_lerp(shade(color, ao), c(0xcbdfea), sheen);
-                (at, RAW_UV, col, n.extend(0.))
+                let uv = if surface == -7. {
+                    vec2(surface + (p.y + xy.y) * 0.001, (p.z + sign * z) * 0.001)
+                } else {
+                    vec2(surface, ao)
+                };
+                (at, uv, col, n.extend(0.))
             });
         }
         for sign in [-1., 1.] {
@@ -61,7 +67,7 @@ impl Body<'_> {
                 }
                 self.b.quad_uv(
                     pts,
-                    [RAW_UV; 4],
+                    [vec2(surface, 0.); 4],
                     shade(color, 0.88),
                     (r * Vec3::Z * sign).extend(0.),
                 );
@@ -80,7 +86,7 @@ impl Body<'_> {
             let pts = [-dz - dy, dz - dy, dz + dy, -dz + dy].map(|p| self.point(at + p));
             self.b.quad_uv(
                 pts,
-                [RAW_UV; 4],
+                [vec2(self.finish_tag(tint), 0.); 4],
                 c(tint),
                 (self.r * Vec3::X * side).extend(0.),
             );
@@ -152,6 +158,7 @@ impl Body<'_> {
         let origin = self.point(vec3(0., y, 0.));
         let unit = self.unit;
         let r = self.r;
+        let featured = self.featured;
         let rings = [
             (1., 139., STEEL),
             (0.97, 144., DARK),
@@ -185,7 +192,14 @@ impl Body<'_> {
                 _ => 0.3,
             };
             let n = r * (uv * slope).extend(1.).normalize();
-            (pos, RAW_UV, col, n.extend(0.))
+            let tag = if !featured {
+                RAW_UV
+            } else if j >= 5 {
+                vec2(-8. + uv.x * 0.32, uv.y)
+            } else {
+                vec2(-5., 0.)
+            };
+            (pos, tag, col, n.extend(0.))
         });
     }
 }

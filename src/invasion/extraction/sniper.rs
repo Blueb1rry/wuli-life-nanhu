@@ -27,7 +27,9 @@ impl Wake {
         let flight =
             ((end - start).dot(pr.vel) / pr.vel.length_squared().max(1.)).clamp(0., pr.age);
         Self {
-            start,
+            // A blocked barrel has no free flight. Never draw the trail
+            // backwards through the obstacle from a protruding muzzle.
+            start: if flight > 0. { start } else { end },
             end,
             flight,
             fade: 0.,
@@ -41,8 +43,9 @@ pub(super) struct Sniper {
     sound: u8,
     pending_reload: bool,
     optic: bool,
+    inspecting: bool,
     drawn: Option<FirearmKind>,
-    reload_phase: u8,
+    pub(super) empty_selection: Option<usize>,
     combo: usize,
     window: f32,
     stopped: Vec<Wake>,
@@ -78,33 +81,42 @@ impl Raid {
             self.ammo[FirearmKind::SniperRifle.index()],
         )
     }
-    pub(crate) fn sniper_handling(&mut self) -> u8 {
-        let Some(s) = self.sortie.as_mut() else {
-            return 0;
-        };
-        let equipped = self.equipped_firearm == Some(FirearmKind::SniperRifle);
-        let optic = equipped && self.ads > 0.77;
+    // One-shot input edges only. The magazine clock emits reload events
+    // independently, including multiple contacts crossed by a long frame.
+    pub(crate) fn gun_handling(&mut self) -> Option<(usize, crate::music::GunCue)> {
+        use crate::music::GunCue::*;
         let weapon = self.equipped_firearm;
-        let phase = if self.equipped_firearm.is_some() {
-            self.magazine
-                .reload_remaining()
-                .map_or(0, |t| if t > 0.34 { 1 } else { 2 })
+        let id = weapon.and_then(|k| self.gun_id(k));
+        let inspecting = self.inspection() > 0.;
+        let r = &mut self.sortie.as_mut()?.sniper;
+        if let Some(id) = r.empty_selection.take() {
+            return Some((id, DryFire));
+        }
+        let changed = r.drawn != weapon;
+        if changed {
+            r.optic = false;
+            r.inspecting = false;
+            r.drawn = weapon;
+        }
+        let kind = weapon?;
+        let id = id?;
+        let featured = matches!(id, 12 | 23..=25 | 31);
+        let threshold = if r.optic { 0.36 } else { 0.72 };
+        let optic = (featured || kind == FirearmKind::SniperRifle) && self.ads > threshold;
+        let cue = if changed {
+            Some(Draw)
+        } else if featured && inspecting && !r.inspecting {
+            Some(Inspect)
+        } else if !self.magazine.reloading() && optic != r.optic && (optic || featured) {
+            Some(if optic { AimIn } else { AimOut })
         } else {
-            0
+            None
         };
-        let r = &mut s.sniper;
-        let event = if phase != 0 && phase != r.reload_phase {
-            phase + 1
-        } else if phase == 0 && ((optic && !r.optic) || (weapon.is_some() && r.drawn != weapon)) {
-            1
-        } else {
-            0
-        };
-        r.drawn = weapon;
         r.optic = optic;
-        r.reload_phase = phase;
-        event
+        r.inspecting = inspecting;
+        cue.map(|event| (id, event))
     }
+    /// Bits 0/1 are open/close. A single long frame may cross both.
     pub(crate) fn take_bolt_sound(&mut self) -> u8 {
         self.sortie
             .as_mut()
@@ -158,13 +170,13 @@ impl Raid {
         let Some(age) = s.cycle else { return reload };
         let next = age + dt;
         if age < 0.28 && next >= 0.28 {
-            s.sound = 1;
+            s.sound |= 1;
         }
         if age < 0.535 && next >= 0.535 {
-            s.sound = 2;
+            s.sound |= 2;
         }
         s.pending_reload |= reload;
-        if next < CYCLE_END {
+        if next + 1e-6 < CYCLE_END {
             s.cycle = Some(next);
             return false;
         }
@@ -255,6 +267,194 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gun_cues_follow_magazine_animation_once_and_cancel_on_stow() {
+        use crate::music::GunCue::*;
+        for hz in [24, 60, 120] {
+            for empty in [false, true] {
+                let mut g = Game::default();
+                g.start_extraction();
+                let r = &mut g.raid;
+                let gun = WEAPONS[0];
+                let i = gun.index();
+                assert_eq!(r.gun_handling(), Some((12, Draw)));
+                assert!(r.gun_handling().is_none());
+                let shots = if empty { 40 } else { 6 };
+                for _ in 0..shots {
+                    r.magazine.spent(gun);
+                    r.ammo[i] -= 1;
+                }
+                let mut events = Vec::new();
+                for frame in 0..=2 * hz {
+                    r.magazine
+                        .advance(Some(gun), r.ammo[i], 1. / hz as f32, frame == 0 && !empty);
+                    for (id, action, _) in r.take_reload_sounds() {
+                        assert_eq!(id, 12);
+                        events.push(action);
+                    }
+                    assert_eq!(r.take_reload_sounds().count(), 0);
+                    assert!(r.gun_handling().is_none());
+                }
+                if empty {
+                    assert_eq!(
+                        events,
+                        [Reach, Eject, Stow, Retrieve, Insert, Touch, Chamber, Settle]
+                    );
+                } else {
+                    assert_eq!(events, [Reach, Eject, Stow, Retrieve, Insert, Settle]);
+                }
+                r.magazine.spent(gun);
+                r.ammo[i] -= 1;
+                r.magazine.advance(Some(gun), r.ammo[i], 0., true);
+                r.magazine.advance(Some(gun), r.ammo[i], 0.2, false);
+                assert_eq!(
+                    r.take_reload_sounds()
+                        .map(|(_, c, _)| c)
+                        .collect::<Vec<_>>(),
+                    [Reach, Eject]
+                );
+                r.magazine.advance(Some(gun), r.ammo[i], 0.4, false);
+                r.select_sortie_weapon(Some(1), false);
+                assert_eq!(r.take_reload_sounds().count(), 0);
+                assert_eq!(r.gun_handling(), Some((31, Draw)));
+                assert!(r.gun_handling().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn ak_rack_also_follows_a_partial_reload_and_never_repeats() {
+        use crate::music::GunCue::*;
+        for hz in [15, 24, 60, 144] {
+            let mut g = Game::default();
+            g.start_extraction();
+            g.store.guns[23] = 1;
+            g.store.equip(23);
+            let r = &mut g.raid;
+            r.apply_kit(g.store.issue());
+            assert_eq!(r.gun_handling(), Some((23, Draw)));
+            let k = WEAPONS[0];
+            let i = k.index();
+            let dt = 1. / hz as f32;
+            for count in [1, 30] {
+                r.ammo[i] = 120;
+                for _ in 0..count {
+                    r.magazine.spent(k);
+                    r.ammo[i] -= 1;
+                }
+                let mut events = Vec::new();
+                let contacts = if count == 1 {
+                    [0.015, 0.26, 0.57, 0.87, 1.26, 1.58, 1.77, 1.87, 2.08]
+                } else {
+                    [0.015, 0.29, 0.65, 1.06, 1.49, 1.91, 2.11, 2.22, 2.45]
+                };
+                for frame in 0..=hz * 3 {
+                    r.magazine.advance(Some(k), r.ammo[i], dt, frame == 0);
+                    for (id, cue, late) in r.take_reload_sounds() {
+                        assert_eq!(id, 23);
+                        let when = contacts[events.len()] - cue.lead_ms(id) as f32 * 0.001;
+                        assert!((frame as f32 * dt - when).abs() < dt + 0.0001);
+                        assert!((frame as f32 * dt - when - late).abs() < 1e-5);
+                        events.push(cue);
+                    }
+                }
+                assert_eq!(
+                    events,
+                    [
+                        Reach, Eject, Stow, Retrieve, Insert, Touch, Pull, Chamber, Settle
+                    ]
+                );
+                assert!(!r.magazine.reloading());
+            }
+            r.ammo[i] = 0;
+            r.select_sortie_weapon(Some(0), false);
+            assert_eq!(r.gun_handling(), Some((23, DryFire)));
+            assert!(r.gun_handling().is_none());
+        }
+    }
+
+    #[test]
+    fn aim_sound_latches_once_in_each_direction() {
+        use crate::music::GunCue::*;
+        let mut g = Game::default();
+        g.start_extraction();
+        let r = &mut g.raid;
+        for (slot, id) in [(0, 12), (1, 31)] {
+            r.select_sortie_weapon(Some(slot), false);
+            assert_eq!(r.gun_handling(), Some((id, Draw)));
+            let mut events = Vec::new();
+            for ads in [0., 0.6, 0.75, 0.65, 0.86, 1., 1., 0.44, 0.35, 0.48, 0.] {
+                r.ads = ads;
+                events.extend(r.gun_handling());
+            }
+            assert_eq!(events, [(id, AimIn), (id, AimOut)]);
+            r.inspect_gun();
+            assert_eq!(r.gun_handling(), Some((id, Inspect)));
+            assert!(r.gun_handling().is_none());
+            r.advance_inspect(0., true);
+            assert!(r.gun_handling().is_none());
+        }
+    }
+
+    #[test]
+    fn faster_sniper_rounds_are_limited_to_library_modes() {
+        let mut g = Game::default();
+        for mode in 0..3 {
+            match mode {
+                0 => g.start_invasion(0),
+                1 => g.start_extraction(),
+                _ => g.deploy_defense(0),
+            }
+            let r = &mut g.raid;
+            let k = FirearmKind::SniperRifle;
+            r.ammo[k.index()] = 5;
+            r.fire_firearm(k);
+            let p = r.firearm_projs[0];
+            let speed = if mode == 0 { 225. } else { 900. };
+            assert!((p.vel.length() - speed).abs() < 0.001);
+            assert!((p.vel.length() * p.life - 371.25).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn last_frame_sniper_sweep_stops_at_cover_range_or_enemy() {
+        let mut g = Game::default();
+        g.deploy_defense(0);
+        g.step_insertion(0., &campus::world(), true);
+        let r = &mut g.raid;
+        r.mini_frogs.retain(|f| f.pos == pt(0., -136.));
+        let target = r.mini_frogs[0].center();
+        let hp = r.mini_frogs[0].hp;
+        let mut fire = |distance: f32, range: f32| {
+            let origin = target - Vec3::Z * distance;
+            r.firearm_projs.push(FirearmProj {
+                pos: origin,
+                origin,
+                vel: Vec3::Z * 900.,
+                kind: FirearmKind::SniperRifle,
+                age: 0.,
+                life: range / 900.,
+            });
+            let count = r.sniper_wakes().len();
+            r.step_firearms(0.05, 100);
+            assert!(r.firearm_projs.is_empty());
+            assert_eq!(r.sniper_wakes().len(), count + 1);
+            (
+                r.sniper_wakes()[count].end.z,
+                r.mini_frogs.first().map_or(0., |f| f.hp),
+            )
+        };
+        let (end, health) = fire(15., 20.);
+        assert!((end + 145.52).abs() < 0.001);
+        assert_eq!(health, hp);
+        let (end, health) = fire(6., 2.);
+        assert!((end - (target.z - 4.)).abs() < 0.001);
+        assert_eq!(health, hp);
+        let (end, health) = fire(6., 8.);
+        assert!(end <= target.z && health < hp);
+    }
+
     #[test]
     fn bolt_cycle_queues_reload_without_adding_or_wasting_a_round() {
         let mut g = Game::default();
@@ -367,7 +567,9 @@ mod tests {
         let r = &mut g.raid;
         let mut bag = crate::armory::Armory::default().bag();
         bag.guns[0] = Some(9);
-        bag.blade = 0;
+        // The bayonet retains the original 660 ms heavy attack. The default
+        // dagger now only has a two-hit primary attack.
+        bag.blade = 4;
         r.apply_kit(bag);
         let primary = WEAPONS[0].index();
         let start = r.ammo[primary];

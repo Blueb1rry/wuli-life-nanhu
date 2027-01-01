@@ -1,8 +1,9 @@
 //! The blade shares the empty firearm slot with other modes, but only a
-//! deployed solo raid is allowed to use it. Strike at the crossing of the
-//! animation's contact frame, even if a slow render skips that frame.
+//! deployed solo raid is allowed to use it. Sweep the dagger over the elapsed
+//! animation interval. Other blades retain their original contact frames.
 use super::*;
 mod claw;
+mod dagger;
 mod flourish;
 mod styles;
 
@@ -23,6 +24,7 @@ pub(super) struct Blade {
     sound: u8,
     flip: f32,
     inspect: f32,
+    combo: dagger::Combo,
 }
 
 impl Blade {
@@ -35,8 +37,7 @@ impl Blade {
     }
 }
 
-// Variants share the three existing attack rhythms. Cosmetic choices cannot
-// create a stronger fourth tier in the shop.
+// Legacy attack timings and base damage. The dagger has its own contact track.
 fn style(kind: u8) -> u8 {
     match kind {
         1 | 3 | 6 | 7 | 10 | 12 | 14 | 20 => 1,
@@ -50,6 +51,7 @@ pub(in crate::invasion) struct Pose {
     pub phase: f32,
     pub heavy: bool,
     pub side: f32,
+    pub chest: f32,
     #[cfg(test)]
     pub flip: f32,
     #[cfg(test)]
@@ -103,6 +105,7 @@ impl Raid {
             inspect: blade.inspect,
             heavy: blade.heavy,
             side: if blade.reverse { -1. } else { 1. },
+            chest: blade.combo.chest(),
             #[cfg(test)]
             flip,
             flourish: match kind {
@@ -136,6 +139,13 @@ impl Raid {
         let blade = &mut run.blade;
         let kind = run.kit.blade;
         blade.flourish(kind, dt, input.inspect);
+        if kind == 0 {
+            let contact = blade.step_dagger(dt, input, &mut self.firearm_cd);
+            if let Some(sweep) = contact {
+                self.blade_contact(kind, false, Some(sweep));
+            }
+            return;
+        }
         if blade.duration <= 0. && self.firearm_cd <= 0. && (input.fire || input.ads) {
             blade.heavy = input.ads;
             blade.inspect = 0.;
@@ -167,11 +177,11 @@ impl Raid {
             blade.phase = 0.;
         }
         if strike {
-            self.blade_contact(kind, heavy);
+            self.blade_contact(kind, heavy, None);
         }
     }
 
-    fn blade_contact(&mut self, kind: u8, heavy: bool) {
+    fn blade_contact(&mut self, kind: u8, heavy: bool, sweep: Option<dagger::Sweep>) {
         let (reach, arc, damage, color) = match style(kind) {
             1 => (1.95, 0.48, if heavy { 76. } else { 35. }, 0x72eee1),
             2 => (2.52, 0.24, if heavy { 176. } else { 85. }, 0xffba52),
@@ -183,24 +193,35 @@ impl Raid {
         for (i, frog) in self.mini_frogs.iter().enumerate() {
             let d = frog.pos - self.player;
             let dist = d.length();
-            if dist > reach
-                || d.dot(facing) < arc * dist
-                || (frog.floor() - self.player_h).abs() > 1.28
-                || (frog.center().y - origin.y).abs() > 1.45
-                || self
-                    .sortie
-                    .as_ref()
-                    .and_then(|s| s.indoor_grid(frog.pos))
-                    .or(self.mini_walls.as_ref())
-                    .is_some_and(|g| !g.can_hit(self.player, frog.pos))
-                || self.hall_hit(origin, frog.center()).is_some()
+            let priority = if let Some(s) = sweep {
+                let Some(priority) = s.priority(frog, d, facing, dist) else {
+                    continue;
+                };
+                priority
+            } else if dist <= reach && d.dot(facing) >= arc * dist {
+                dist
+            } else {
+                continue;
+            };
+            // A downhill cut can catch the upper body even if the centre
+            // is below the arc. Still reject different floors and cover.
+            let mut contact = frog.center();
+            if sweep.is_some() && contact.y < origin.y {
+                contact.y = (contact.y + 0.32 * frog.height()).min(origin.y);
+            }
+            if (frog.floor() - self.player_h).abs() > 1.28
+                || (contact.y - origin.y).abs() > 1.45
+                || self.sortie.as_ref().is_some_and(|s| {
+                    !s.close_path_clear(self.player, frog.pos, self.mini_walls.as_ref())
+                })
+                || self.hall_hit(origin, contact).is_some()
             {
                 continue;
             }
-            targets.push((i, dist));
+            targets.push((i, priority));
         }
         targets.sort_by(|a, b| a.1.total_cmp(&b.1));
-        targets.truncate(if style(kind) == 2 { 3 } else { 1 });
+        targets.truncate(sweep.map_or(if style(kind) == 2 { 3 } else { 1 }, |s| s.remaining()));
         // Higher indices first: each kill can swap_remove from the live list.
         targets.sort_by_key(|t| std::cmp::Reverse(t.0));
         if !targets.is_empty() {
@@ -209,8 +230,19 @@ impl Raid {
             self.hitstop = self.hitstop.max(if heavy { 0.055 } else { 0.025 });
         }
         for (i, _) in targets {
+            if sweep.is_some() {
+                self.sortie
+                    .as_mut()
+                    .unwrap()
+                    .blade
+                    .combo
+                    .mark(self.mini_frogs[i].id);
+            }
             let at = self.mini_frogs[i].center();
             let dead = self.damage_mini_frog(i, damage * self.weapon_bonus());
+            if !dead {
+                self.stagger_from_blade(i, heavy && style(kind) == 2);
+            }
             self.hit_sfx = self.hit_sfx.max(if dead { 2 } else { 1 });
             self.spawn_hit_sparks(at, color, if heavy { 5 } else { 3 });
             self.push_burst(at, 0.13, 0.5, color, BurstKind::Starburst);
@@ -220,6 +252,32 @@ impl Raid {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Game {
+    /// Native 60 Hz replay. Hold a pair, then tap twice while the first
+    /// animation is still playing to exercise the same queue as live input.
+    pub(super) fn dagger_photo(&mut self, frame: usize) {
+        self.start_extraction();
+        let r = &mut self.raid;
+        r.select_sortie_weapon(Some(2), false);
+        let dt = 1. / 120.;
+        for t in 0..=frame * 2 {
+            let input = Input {
+                fire: (144..230).contains(&t) || matches!(t, 342 | 376),
+                ..Default::default()
+            };
+            r.speed = match t {
+                45..=75 => 4.5,
+                76..=125 => 9.6,
+                _ => 0.,
+            };
+            r.time += dt;
+            r.stride += dt * r.speed * 1.35;
+            r.equip_anim = (r.equip_anim + dt * 4.4).min(1.);
+            r.firearm_cd = (r.firearm_cd - dt).max(0.);
+            r.step_running(dt, input);
+            r.step_blade(dt, input);
+        }
+    }
+
     /// Play the same switch and F inputs on a 120 Hz simulation clock.
     /// Recreate the input prefix for repeatable screenshots in either pass.
     pub(super) fn knife_photo(&mut self, kind: u8, idx: usize) {
@@ -314,15 +372,164 @@ mod tests {
         let r = &mut g.raid;
         let ammo = r.ammo;
         add(r, 0., 1.5);
-        r.step_blade(0.09, light());
-        assert_eq!(r.mini_frogs[0].hp, 60.);
-        r.step_blade(0.09, light());
-        assert_eq!(r.mini_frogs[0].hp, 6.);
         r.step_blade(0.18, light());
+        assert_eq!(r.mini_frogs[0].hp, 60.);
+        r.step_blade(0.18, light());
+        assert_eq!(r.mini_frogs[0].hp, 6.);
+        r.step_blade(0.14, light());
         assert_eq!(r.mini_frogs[0].hp, 6.);
         assert_eq!(ammo, r.ammo);
         assert_eq!(r.mini_frogs_defeated, 0);
     }
+    #[test]
+    fn dagger_taps_chain_once_and_never_use_the_heavy_button() {
+        for rate in [24, 30, 60, 144] {
+            let r = &mut wield(0).raid;
+            add(r, 0., 2.62);
+            r.mini_frogs[0].hp = 300.;
+            r.mini_frogs[0].max_hp = 300.;
+            let dt = 1. / rate as f32;
+            for frame in 0..rate * 3 / 2 {
+                r.step_blade(
+                    dt,
+                    Input {
+                        ads: true,
+                        fire: frame == 0 || frame == rate / 8,
+                        ..Default::default()
+                    },
+                );
+                assert!(!r.blade_pose().unwrap().heavy);
+            }
+            assert_eq!(r.mini_frogs[0].hp, 192., "rate {rate}");
+            assert!(r.looping_inspect());
+            assert_eq!(r.blade_pose().unwrap().chest, 0.);
+            r.step_blade(dt, light());
+            assert!(r.blade_pose().unwrap().side > 0.);
+        }
+    }
+
+    #[test]
+    fn held_dagger_stab_sounds_once_and_hits_after_the_pullback() {
+        let r = &mut wield(0).raid;
+        // Finish the draw first so its cloth and catch cannot be mistaken
+        // for a strike cue on the first simulated frame.
+        assert_eq!(r.take_blade_sound(), 1);
+        r.step_blade(0.15, Input::default());
+        assert_eq!(r.take_blade_sound(), 14);
+        r.step_blade(0.31, Input::default());
+        assert_eq!(r.take_blade_sound(), 11);
+        r.step_blade(0.167, light());
+        assert_eq!(r.take_blade_sound(), 0);
+        r.step_blade(0.002, light());
+        assert_eq!(r.take_blade_sound(), 4);
+        r.step_blade(0.331, light());
+        assert_eq!(r.take_blade_sound(), 0);
+        add(r, 0., 1.5);
+        // The 300–420 ms frame crosses both ends of the stab contact window.
+        for (dt, cue, hp) in [
+            (0.18, 0, 60.), // pulled back
+            (0.017, 0, 60.),
+            (0.002, 5, 60.),
+            (0.101, 0, 60.), // still extending
+            (0.12, 0, 6.),
+            (0.33, 0, 6.),
+        ] {
+            r.step_blade(dt, light());
+            assert_eq!(r.take_blade_sound(), cue);
+            assert_eq!(r.mini_frogs[0].hp, hp);
+        }
+        assert!(r.looping_inspect());
+    }
+
+    #[test]
+    fn dagger_sweeps_right_to_left_and_does_not_damage_replacements_or_rear_targets() {
+        let r = &mut wield(0).raid;
+        for x in [-1.6, 1.6] {
+            add(r, x, 1.65);
+        }
+        add(r, 0., -1.);
+        add(r, 0., 3.3);
+        r.mini_frogs[0].hp = 30.;
+        r.step_blade(0.22, light());
+        assert_eq!(r.mini_frogs_defeated, 1);
+        assert_eq!(r.mini_frogs[1].hp, 60.);
+        for _ in 0..8 {
+            r.step_blade(0.04, Input::default());
+        }
+        assert_eq!(r.mini_frogs[1].hp, 6.);
+        assert_eq!((r.mini_frogs[0].hp, r.mini_frogs[2].hp), (60., 60.));
+        assert!(r.blade_pose().unwrap().chest > 0.99);
+    }
+
+    #[test]
+    fn dagger_remembers_a_tap_during_draw_but_cancels_it_when_stowed() {
+        for switch in [false, true] {
+            let r = &mut wield(0).raid;
+            r.select_sortie_weapon(Some(0), false);
+            r.select_sortie_weapon(Some(2), false);
+            assert_eq!(r.firearm_cd, 0.21);
+            r.step_sortie(0.10, light(), 100);
+            assert_eq!(r.blade_pose().unwrap().phase, 0.);
+            if switch {
+                r.select_sortie_weapon(Some(0), false);
+                r.select_sortie_weapon(Some(2), false);
+            }
+            for _ in 0..5 {
+                r.step_sortie(0.05, Input::default(), 100);
+            }
+            let pose = r.blade_pose().unwrap();
+            assert_eq!(pose.phase > 0., !switch);
+            assert!(pose.side > 0.);
+        }
+    }
+
+    #[test]
+    fn dagger_reaches_the_upper_body_on_both_library_stairs() {
+        let mut game = Game::default();
+        game.deploy_defense(0);
+        game.step_insertion(0., &campus::world(), true);
+        let r = &mut game.raid;
+        r.select_sortie_weapon(Some(2), false);
+        for side in [-1., 1.] {
+            r.player = library::CENTER + pt(side * library::NORTH_STAIR_X, -55.05);
+            r.player_h = floor(r.player);
+            r.aim_cam_fwd = Vec3::NEG_Z;
+            r.mini_frogs.clear();
+            add(r, 0., -2.65);
+            assert!(r.player_h + 1. - r.mini_frogs[0].center().y > 1.45);
+            r.firearm_cd = 0.;
+            r.step_blade(0.36, light());
+            assert_eq!(r.mini_frogs[0].hp, 6.);
+            for _ in 0..6 {
+                r.step_blade(0.1, Input::default());
+            }
+        }
+    }
+
+    #[test]
+    fn dagger_stab_prefers_the_sight_and_respects_cover_and_height() {
+        let r = &mut wield(0).raid;
+        let p = r.player;
+        let mut scene = Scene::default();
+        scene.wall(p.x, p.y + 1., 0.42, 0.12);
+        r.mini_walls = Some(mini_walls::Grid::from_walls(&scene.walls));
+        add(r, 0., 2.85);
+        add(r, 0., 1.5);
+        r.mini_frogs[1].y = 5.;
+        r.step_blade(0.50, light());
+        r.step_blade(0.34, light());
+        assert!(r.mini_frogs.iter().all(|f| f.hp == 60.));
+        r.mini_walls = None;
+        add(r, 1.15, 1.35);
+        add(r, 0.56, 1.4); // within the assist cone, outside the line of aim
+        r.step_blade(0.04, light());
+        assert_eq!(r.mini_frogs[0].hp, 6.);
+        assert_eq!(r.mini_frogs[1].hp, 60.);
+        assert_eq!(r.mini_frogs[2].hp, 60.);
+        assert_eq!(r.mini_frogs[3].hp, 60.);
+        assert_eq!(r.sortie.as_ref().unwrap().blade_staggers.len(), 1);
+    }
+
     #[test]
     fn heavy_sweep_keeps_cover_facing_and_height_rules() {
         let g = &mut wield(2);

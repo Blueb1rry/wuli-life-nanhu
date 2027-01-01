@@ -1,6 +1,6 @@
 //! Each catalogue entry has a playback pitch, body and decay. A different
 //! take supplies the leading transient on each successive round.
-use super::{RATE, TAU, foley, sniper};
+use super::{RATE, TAU, firearms, foley, sniper};
 use crate::armory::GUNS;
 
 const BODY: [f32; GUNS.len()] = [
@@ -18,7 +18,14 @@ fn noise(seed: &mut u32) -> f32 {
     *seed as f32 / 2147483648. - 1.
 }
 
-fn finish(mut dry: Vec<f32>, gain: f32, indoors: bool, level: f32, send: f32) -> Vec<f32> {
+fn finish(
+    mut dry: Vec<f32>,
+    gain: f32,
+    indoors: bool,
+    level: f32,
+    send: f32,
+    diffuse: bool,
+) -> Vec<f32> {
     let end = dry.len() - 1;
     for (i, v) in dry.iter_mut().enumerate() {
         *v *= (i as f32 / 7.).min(1.) * ((end - i) as f32 / ms(9) as f32).min(1.);
@@ -30,14 +37,19 @@ fn finish(mut dry: Vec<f32>, gain: f32, indoors: bool, level: f32, send: f32) ->
     } else {
         [(59, 0.21), (98, -0.11), (156, 0.064), (0, 0.), (0, 0.)]
     };
-    let mut out = vec![0.; dry.len() + if indoors { ms(94) } else { ms(156) }];
+    let tail = if indoors { ms(94) } else { ms(156) };
+    let mut out = vec![0.; dry.len() + tail + if diffuse { ms(90) } else { 0 }];
     let mut reflected = 0.;
-    for (i, x) in dry.into_iter().enumerate() {
+    for (i, &x) in dry.iter().enumerate() {
         out[i] += x;
         reflected += (x - reflected) * 0.46;
         for (delay, weight) in taps {
             out[i + ms(delay)] += reflected * send * weight;
         }
+    }
+    if diffuse {
+        firearms::ambience(&dry, &mut out, indoors, send);
+        return foley::level(out, gain, level);
     }
     let peak = out.iter().fold(0.001_f32, |m, x| m.max(x.abs()));
     let gain = gain.clamp(0., 0.54);
@@ -64,11 +76,25 @@ fn discharge(seed: &mut u32) -> Vec<f32> {
 }
 
 pub(super) fn shot(id: usize, gain: f32, indoors: bool, variant: u16) -> Vec<f32> {
-    if matches!(id, 30 | 31) {
-        let heavy = sniper::shot(gain, indoors, variant);
-        if id == 31 {
-            return heavy;
-        }
+    let mut pcm = near_shot(id, gain, indoors, variant);
+    // Add only after levelling so the original attack and early reflections
+    // do not get attenuated. Play the whole shot in a single output buffer.
+    if let Some((start, tail)) = firearms::echo(id, indoors) {
+        pcm.resize(pcm.len().max(start + tail.len() / 2), 0.);
+        foley::mix(&mut pcm[start..], tail, 1., foley::effect_gain(gain) / 6.5);
+    }
+    pcm
+}
+
+fn near_shot(id: usize, gain: f32, indoors: bool, variant: u16) -> Vec<f32> {
+    if let Some((dry, peak, send)) = firearms::report(id, variant) {
+        return finish(dry, gain, indoors, peak, send, true);
+    }
+    if id == 31 {
+        return sniper::shot(gain, indoors, variant);
+    }
+    if id == 30 {
+        let heavy = sniper::report(gain, indoors, variant);
         // A lighter bolt action uses the same recordings with a modest
         // pitch lift. The handling and re-chambering cues stay independent.
         return (0..(heavy.len() - 1) * 8 / 9)
@@ -81,7 +107,7 @@ pub(super) fn shot(id: usize, gain: f32, indoors: bool, variant: u16) -> Vec<f32
     }
     let mut seed = 0xe708dc0bu32 ^ (id as u32 * 9199) ^ (variant as u32 * 179);
     if id == 34 {
-        return finish(discharge(&mut seed), gain, indoors, 0.304, 0.24);
+        return finish(discharge(&mut seed), gain, indoors, 0.304, 0.24, false);
     }
     let muted = matches!(id, 2 | 13 | 25);
     // Window (ms), speed, second layer, mix ceiling and ambience send.
@@ -119,7 +145,7 @@ pub(super) fn shot(id: usize, gain: f32, indoors: bool, variant: u16) -> Vec<f32
         *v = shaped * decay;
         decay *= fade;
     }
-    finish(dry, gain, indoors, peak, send)
+    finish(dry, gain, indoors, peak, send, false)
 }
 
 #[cfg(test)]
@@ -145,10 +171,78 @@ mod tests {
             assert_eq!(peak(&shot(id, 0., false, 17)), 0.);
             sounds.push(pcm);
         }
-        assert_eq!(sounds[31], sniper::shot(0.54, false, 17));
+        assert_eq!(
+            near_shot(31, 0.54, false, 17),
+            sniper::shot(0.54, false, 17)
+        );
+        assert_eq!(
+            &sounds[31][..ms(235)],
+            &sniper::shot(0.54, false, 17)[..ms(235)]
+        );
         assert!(sounds[30].len() < sounds[31].len());
         for (quiet, regular) in [(2, 1), (13, 12), (25, 24)] {
             assert!(peak(&sounds[quiet]) < peak(&sounds[regular]) * 0.7);
+        }
+    }
+
+    #[test]
+    fn late_returns_preserve_every_guns_attack_and_existing_decay() {
+        let power = |clip: &[f32]| clip.iter().map(|x| x * x).sum::<f32>();
+        for id in 0..GUNS.len() {
+            for inside in [false, true] {
+                for v in 0..3 {
+                    let old = near_shot(id, 0.54, inside, v);
+                    let new = shot(id, 0.54, inside, v);
+                    let end = match id {
+                        12 => 1300,
+                        23 => 1700,
+                        24 => 1500,
+                        31 if inside => 2700,
+                        31 => 4600,
+                        _ => {
+                            assert_eq!(new, old);
+                            continue;
+                        }
+                    };
+                    assert_eq!(new.len(), ms(end));
+                    let first = ms(if id == 31 { 170 } else { 125 });
+                    assert_eq!(&new[..first], &old[..first]);
+                    assert!(power(&new[first..old.len()]) >= power(&old[first..]));
+                    assert!(power(&new[old.len()..]) > 0.001);
+                    assert!(peak(&new[ms(end - 50)..]) < 0.003);
+                    if id == 31 {
+                        if !inside {
+                            assert!(power(&new[ms(3400)..ms(4000)]) > 0.01);
+                            assert!(power(&new[ms(4000)..ms(4400)]) > 0.001);
+                        }
+                        assert!(power(&new[ms(1200)..ms(1600)]) > 0.1);
+                        assert!(power(&new[ms(2000)..ms(2260)]) > 0.008);
+                        assert!(power(&new[ms(1200)..ms(1600)]) > power(&new[ms(2000)..ms(2400)]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_awp_returns_do_not_clip_under_bolt_hits_and_music() {
+        for inside in [false, true] {
+            let mut out = vec![0.; ms(5 * 900 + 4600)];
+            for i in 0..6 {
+                let shot = shot(31, 0.54, inside, i);
+                for (offset, cue) in [
+                    (0, shot),
+                    (12, sniper::confirmation(true, 0.54, usize::from(i))),
+                    (280, sniper::bolt(false, 0.54)),
+                    (535, sniper::bolt(true, 0.54)),
+                ] {
+                    let start = ms(900 * usize::from(i) + offset);
+                    for (x, s) in out[start..].iter_mut().zip(cue) {
+                        *x += s;
+                    }
+                }
+            }
+            assert!(peak(&out) + 0.30 < 1.);
         }
     }
 

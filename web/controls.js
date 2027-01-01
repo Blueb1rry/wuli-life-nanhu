@@ -27,9 +27,13 @@
     if (music.volume !== 0) music.volume = 0;
     if (!music.paused) music.pause();
   }
-  let mode = -1, eventActive = false, drag = false, last = null, pending = false, serial = 0;
+  let mode = -1, eventActive = false, showingResult = false, drag = false, last = null, pending = false, serial = 0;
   let dx = 0, dy = 0, dragHeld = false, preferDrag = false, resumeLock = false;
-  let effects, motor;
+  let effects, motor, wind;
+  function stopWind() {
+    wind?.source.stop();
+    wind = undefined;
+  }
   function stopMotor() {
     motor?.source.stop();
     motor = undefined;
@@ -84,7 +88,7 @@
     screen.style.cursor = mode !== 1 ? 'default' : drag ? (dragHeld ? 'grabbing' : 'grab') : 'none';
     // Until the first game mode arrives, the startup loader owns this status.
     if (mode < 0) return;
-    message.textContent = mode === 1 && drag && !eventActive && !touch?.enabled ? '左键拖动视角　·　V 尝试锁定　·　Esc 暂停' : '';
+    message.textContent = mode === 1 && drag && !eventActive && !showingResult && !touch?.enabled ? '左键拖动视角　·　V 尝试锁定　·　Esc 暂停' : '';
   }
   function fallback(id) {
     if (!pending || id !== serial || !active() || locked()) return;
@@ -119,6 +123,7 @@
   }
   function leave() {
     stopMotor();
+    stopWind();
     ++serial;
     pending = drag = false;
     reset();
@@ -143,7 +148,7 @@
     reload.focus({preventScroll:true});
   }, {once:true});
   window.addEventListener('blur', () => { pauseSong(); leave(); });
-  window.addEventListener('pagehide', () => { pauseSong(); stopMotor(); });
+  window.addEventListener('pagehide', () => { pauseSong(); stopMotor(); stopWind(); });
   // Keep the gesture, but re-anchor in the new viewport on the next move.
   window.addEventListener('resize', resetMotion);
   document.addEventListener('visibilitychange', () => { if(document.hidden) { pauseSong(); leave(); } });
@@ -325,8 +330,50 @@
       }
       // Inventory and funds form one indivisible snapshot. Combining fields
       // across two runs could duplicate purchases or resurrect spent supplies.
+      // Wave checkpoints and personal runs stay on the device. Compare with the
+      // original record before replacing it, including when retiring a run.
+      const guardKey = 'nanhu.defense.v1';
+      env.nanhu_guard_load = (ptr, capacity) => {
+        try {
+          const raw = window.localStorage.getItem(guardKey);
+          if (raw === null) return 0;
+          if (!raw || raw.length > 2097152) return -1;
+          const bytes = new TextEncoder().encode(raw);
+          if (!capacity) return bytes.length;
+          if (bytes.length > capacity) return -1;
+          new Uint8Array(wasm_memory.buffer, ptr, bytes.length).set(bytes);
+          return bytes.length;
+        } catch { return -1; }
+      };
+      env.nanhu_guard_save = (prev, n, ptr, len, bankPtr, bankLen) => {
+        try {
+          const store = window.localStorage, decoder = new TextDecoder();
+          const read = (at, size) => decoder.decode(new Uint8Array(wasm_memory.buffer, at, size));
+          const before = n ? read(prev, n) : null, next = read(ptr, len);
+          if (pendingBank !== null || bankBusy) return 0;
+          if (!walletReadable || store.getItem(guardKey) !== before ||
+              store.getItem(bankKey) !== baseline) return -1;
+          const balance = bankLen ? read(bankPtr, bankLen) : null;
+          store.setItem(guardKey, next);
+          if (store.getItem(guardKey) !== next) return -1;
+          if (balance !== null) {
+            try {
+              store.setItem(bankKey, balance);
+            } catch {
+              // Storage quota can allow the slot but reject the inventory.
+              if (store.getItem(guardKey) !== next) return -1;
+              if (before === null) store.removeItem(guardKey);
+              else store.setItem(guardKey, before);
+              return 0;
+            }
+            if (store.getItem(bankKey) !== balance) return -1;
+            baseline = balance;
+          }
+          return 1;
+        } catch { return 0; }
+      };
       const bankKey = 'nanhu.extraction.v3';
-      let baseline = null, pendingBank = null, bankBusy = false, bankRetry = 0;
+      let walletReadable = true, baseline = null, pendingBank = null, bankBusy = false, bankRetry = 0;
       function warnBank(text) {
         bankWarning = text;
         updateSaveWarning();
@@ -342,13 +389,17 @@
           baseline = raw;
           return bytes.length;
         } catch {
+          walletReadable = false;
           // A failed read is never permission to overwrite an existing save.
           // Only allow a retry against empty storage, never a populated slot.
           warnBank('暂时无法读取仓库，使用临时配置。请恢复存储权限后刷新。');
           return 0;
         }
       };
-      env.nanhu_bank_invalid = () => warnBank('仓库记录无法读取，已保留原记录。本页改动不会保存。');
+      env.nanhu_bank_invalid = () => {
+        walletReadable = false;
+        warnBank('仓库记录无法读取，已保留原记录。本页改动不会保存。');
+      };
       function commitBank() {
         if (pendingBank === null || bankBusy) return;
         function write() {
@@ -361,6 +412,7 @@
           }
           if (current !== pendingBank) store.setItem(bankKey, pendingBank);
           if (store.getItem(bankKey) !== pendingBank) throw new Error('Inventory write failed');
+          walletReadable = true;
           baseline = pendingBank;
           pendingBank = null;
           warnBank('');
@@ -656,6 +708,20 @@
         source.buffer = buffer;
         return source;
       }
+      env.nanhu_wind = (ptr, count, rate, gain) => {
+        if (gain <= 0 || mode !== 1 || !active() || effects?.state !== 'running') return stopWind();
+        if (!wind) {
+          const source = sound(ptr, count, rate);
+          const level = effects.createGain();
+          level.gain.value = 0;
+          source.loop = true;
+          source.connect(level);
+          level.connect(effects.destination);
+          source.start();
+          wind = {source, level};
+        }
+        wind.level.gain.setTargetAtTime(gain, effects.currentTime, 0.025);
+      };
       env.nanhu_motor = (ptr, count, rate, gain, speed) => {
         if (gain <= 0 || mode !== 1 || !active() || effects?.state !== 'running') return stopMotor();
         if (!motor) {
@@ -707,6 +773,11 @@
         touch.soloItem(lastItem);
       };
       env.nanhu_touch = flags => {
+        // Queries and negative UI codes do not change the result state.
+        if (flags >= 0 && showingResult !== Boolean(flags & 256)) {
+          showingResult = Boolean(flags & 256);
+          updateCursor();
+        }
         // Query calls (-3, -4) must not move the FPS widget between frames.
         if (flags === -1 || flags === -2 || flags === -5 || flags === -6 || flags === -7 || flags === -8 || flags === -9 || flags === -12 || flags === -15) {
           const page = flags === -1 ? 'title' : flags === -6 ? 'workshop' : flags === -7 ? 'about' : flags === -8 ? 'depot' : flags === -9 ? 'library' : flags === -12 ? 'notices' : flags === -15 ? 'fitting' : 'panel';
@@ -1131,7 +1202,7 @@
     else if (location.origin === 'https://app.liunianai.cn') fail();
     else {
       window.nanhuBoot?.('正在启动游戏引擎', 4, '正在读取本地构建');
-      start('./nanhu.wasm?v=1521-library');
+      start('./nanhu.wasm?v=182-reload30');
     }
   }
 })();

@@ -1,6 +1,8 @@
 //! Handheld models for the solo raid. One transform drives both the grip IK
 //! and the custom blade facets in player and observer views.
 use super::*;
+mod dagger;
+mod field_dagger;
 mod finish;
 use finish::Finish;
 type View = Option<(Vec3, Vec3, Vec3, Vec3)>;
@@ -28,6 +30,9 @@ pub(super) fn pose(raid: &Raid, first: bool, camera: View) -> WeaponPose {
             Quat::from_rotation_y(-raid.player_face),
         )
     };
+    if b.kind == 0 {
+        return dagger::pose(raid, &b, eye, basis, first);
+    }
     let ramp = |lo, hi| smoothstep_f32(lo, hi, b.phase);
     let pull = ramp(0., 0.22) - ramp(0.22, 0.435);
     let cut = ramp(0.235, 0.53) - ramp(0.56, 0.98);
@@ -684,7 +689,10 @@ pub(super) fn render(batch: &mut VfxBatch, raid: &Raid, first: bool, camera: Vie
         finish: Finish::new(b.kind, raid.outfit().1),
     };
     match b.kind {
-        0 => model.dagger(),
+        0 => {
+            model.q = dagger::model_rotation(p.rot);
+            model.field_dagger();
+        }
         1 => {
             let m = b.flourish;
             model.butterfly(m.leaf, m.handle, m.turn, m.release);
@@ -719,7 +727,7 @@ pub(super) fn display_skin(batch: &mut VfxBatch, id: u8, skin: u8) {
         finish: Finish::new(id, skin),
     };
     match id {
-        0 => m.dagger(),
+        0 => m.field_dagger(),
         1 => m.butterfly(0., 0., 0., 0.),
         2 => m.dragon(),
         10 => {

@@ -7,6 +7,23 @@ use library::{
 
 pub(super) const GOAL: Vec2 = Vec2::new(CENTER.x, CENTER.y - 15.);
 const OFFSETS: [f32; 6] = [-1., -0.18, 0.38, -0.49, 0.07, 0.88];
+pub(super) const FILES: usize = OFFSETS.len();
+pub(super) const ROUTES: usize = 3;
+// The files share a stem up to the flag court and merge below the car park.
+// Preserve the file through the turn so knockback retraces the same corners.
+pub(super) const FORK: usize = 7;
+pub(super) const JOIN: usize = 12;
+
+// A fresh runner has only a file. The remaining groups of six slots encode
+// a committed path through the plaza, including the original marked route.
+pub(super) fn routed_slot(file: usize, route: usize) -> usize {
+    debug_assert!(file < FILES && route < ROUTES);
+    file + FILES * (1 + route)
+}
+
+pub(super) fn route(slot: usize) -> Option<usize> {
+    (slot / FILES).checked_sub(1)
+}
 
 pub(super) fn hub() -> Vec2 {
     CENTER + pt(0., -23.)
@@ -30,7 +47,7 @@ fn side(lane: usize) -> f32 {
 
 pub(super) fn spawn(lane: usize, slot: usize) -> Vec2 {
     pt(
-        side(lane) * (2.8 + 1.45 * OFFSETS[slot]),
+        side(lane) * (2.8 + 1.45 * OFFSETS[slot % FILES]),
         boxue::SCREEN_Z - 5.,
     )
 }
@@ -39,20 +56,42 @@ pub(super) fn front(lane: usize) -> Vec2 {
     pt(side(lane) * 23., -130.)
 }
 
-pub(super) fn advance(
-    pos: &mut Vec2,
-    lane: usize,
-    slot: usize,
-    step: &mut usize,
-    distance: f32,
-) -> bool {
+pub(super) fn path(lane: usize, slot: usize) -> [Vec2; 22] {
     let square = |x: f32, z| pt(side(lane) * x, z);
     let at = |x: f32, z| CENTER + square(x, z);
-    let offset = OFFSETS[slot];
+    let offset = OFFSETS[slot % FILES];
     let stair = NORTH_STAIR_X + 2. * offset;
     let landing = NORTH_LANDING_Z - 1.4 * offset;
     let doorway = 1.02 + 0.24 * offset;
-    let path = [
+    let exit = square(26. + 1.5 * offset, -79.5);
+    let plaza = match route(slot) {
+        // Pass the first row of low cover, thread the middle gap, then
+        // clear the last two obstacles before joining the stair approach.
+        Some(1) => [
+            square(6.2 + 0.4 * offset, -130.),
+            square(2.35 + 0.44 * offset, -123.),
+            square(2.35 + 0.44 * offset, -113.),
+            square(14. + offset, -102.),
+        ],
+        // Walk along the inside of the lamp posts and planters.
+        Some(2) => [
+            square(33. + offset, -130.),
+            square(33. + offset, -123.),
+            square(33. + offset, -113.),
+            square(33. + offset, -102.),
+        ],
+        _ => {
+            let a = front(lane) + square(1.5 * offset, 0.);
+            // Keep segment numbers aligned for the existing traffic brake.
+            [
+                a,
+                a.lerp(exit, 7. / 50.5),
+                a.lerp(exit, 17. / 50.5),
+                a.lerp(exit, 28. / 50.5),
+            ]
+        }
+    };
+    [
         // The arch, circular lawn and flag court are centred on the square,
         // whereas the library is offset to the west. Stay inside the arch
         // until the curved wings are behind the runners.
@@ -65,8 +104,11 @@ pub(super) fn advance(
         // Pass between the flag plinth and the two grass plots.
         square(5.15 + 0.7 * offset, -213.),
         square(5.15 + 0.7 * offset, -181.),
-        front(lane) + square(1.5 * offset, 0.),
-        square(26. + 1.5 * offset, -79.5),
+        plaza[0],
+        plaza[1],
+        plaza[2],
+        plaza[3],
+        exit,
         // Cross below the car park hedges before fanning out on the stairs.
         at(33. + 0.7 * offset, -library::ARRIVAL),
         at(stair, -STAIR_END - 2.8),
@@ -78,7 +120,17 @@ pub(super) fn advance(
         at(doorway, -DOOR + 2.55),
         at(1.9 + 0.9 * offset, -25.),
         GOAL,
-    ];
+    ]
+}
+
+pub(super) fn advance(
+    pos: &mut Vec2,
+    lane: usize,
+    slot: usize,
+    step: &mut usize,
+    distance: f32,
+) -> bool {
+    let path = path(lane, slot);
     // Step is the index at the start of the current segment. A broadcast
     // can push a runner back across several corners, even from the goal.
     let back = distance < 0.;
@@ -157,7 +209,7 @@ mod tests {
         assert_eq!(check(GOAL), DECK);
         for lane in 0..2 {
             assert_eq!(check(front(lane) + pt(side(lane) * 3.5, 0.)), 0.);
-            for slot in 0..OFFSETS.len() {
+            for slot in 0..FILES * (1 + ROUTES) {
                 let mut pos = spawn(lane, slot);
                 let mut step = 0;
                 let mut prev = check(pos);

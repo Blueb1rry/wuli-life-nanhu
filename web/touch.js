@@ -77,6 +77,9 @@
     scope.setAttribute('aria-pressed', String(next.ads));
     const blade = next.kind === 9;
     if (flags & 32) byId('jump').textContent = next.intro ? '跳过' : jumpLabel(flags);
+    // A blade encodes its catalogue index in the loaded-round field.
+    const dagger = blade && next.loaded === 0;
+    scope.hidden = dagger;
     scope.textContent = blade ? '重击' : next.ads ? '关镜' : '开镜';
     reload.textContent = next.loading ? '装填中' : '换弹';
     reload.disabled = next.loading || !next.kind || !next.reserve;
@@ -194,7 +197,11 @@
     if (!p) return;
     pointers.delete(id);
     if (p.kind === 'fire') firing = false;
-    if (p.kind === 'menu') menuPointer('up', p);
+    if (p.kind === 'menu') {
+      // A touch cancellation must release the button without committing a
+      // planning drag at the last sampled map position.
+      menuPointer('up', mode === 7 && !confirmed ? {x:-32, y:-32} : p);
+    }
     if (p.kind === 'stick') stick.firstElementChild.style.transform = '';
     p.el.classList.remove('active');
     syncKeys();
@@ -267,13 +274,20 @@
     if (el === canvas && (!extras.hidden || !spells.hidden)) return showExtras(false);
     const kind = el.id === 'fire' ? 'fire' : button ? 'key' : el === stick ? 'stick' : mode === 1 ? 'look' : 'menu';
     const same = [...pointers.values()].filter(p => p.el === el);
-    if (same.length >= (kind === 'look' ? 2 : 1)) return;
+    const planning = mode === 7 && el === canvas && kind === 'menu';
+    if (same.length >= (kind === 'look' || planning ? 2 : 1)) return;
     const p = {...point(e), kind, el, keys:[]};
     pointers.set(e.pointerId, p);
     // The action palette closes on press. Keep capture on a visible parent
     // so a held inspection/lean is released only on lift or cancellation.
     const paletteKey = extras.contains(el) || spells.contains(el);
     (paletteKey ? stage : el).setPointerCapture(e.pointerId);
+    if (planning && same.length === 1) {
+      // Cancel on empty space, never commit a purchase or a tower move.
+      if (same[0].kind === 'menu') menuPointer('up', {x:-32, y:-32});
+      same[0].kind = p.kind = 'pinch';
+      return;
+    }
     if (el.dataset.raid) {
       el.classList.add('active');
       if (kind === 'fire') firing = true;
@@ -301,6 +315,16 @@
     if (p.kind === 'stick') return steer(e, p);
     if (p.kind === 'key') return;
     const at = point(e);
+    if (p.kind === 'pinch') {
+      const other = [...pointers.values()].find(q => q !== p && q.kind === 'pinch');
+      if (other) {
+        const span = a => Math.hypot(a.x - other.x, a.y - other.y);
+        const change = span(at) - span(p);
+        if (Math.abs(change) > .5) wasm_exports.mouse_wheel(0, Math.sign(change) * Math.min(1, Math.abs(change)/12));
+      }
+      Object.assign(p, at);
+      return;
+    }
     if (p.kind === 'look' || p.kind === 'fire') {
       const other = p.kind === 'look' && pointers.size > 1 && [...pointers.values()].find(q => q !== p && q.kind === 'look');
       if (other) {
@@ -387,6 +411,11 @@
             for (const [id,p] of pointers) if (p.el === byId('dive')) release(id);
           }
         }
+        return 1;
+      }
+      if (flags === -16 || flags === -17) {
+        const skip = byId('skip-loot'), hidden = flags === -17;
+        if (skip.hidden !== hidden) skip.hidden = hidden;
         return 1;
       }
       if (flags === -10 || flags === -11) {

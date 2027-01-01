@@ -2,7 +2,30 @@
 //! Grips, optic line and bolt clearance are shared with the two base poses.
 use super::*;
 use crate::armory::GUNS;
+mod ak;
+mod carbine;
+pub(super) mod field;
 mod finish;
+mod furniture;
+mod handling;
+mod optic;
+mod surface;
+use crate::invasion::reload::ReloadMotion;
+use handling::{rack, release, transfer};
+pub(super) use handling::{shoulder, support};
+
+// Soften outdoor light over the last few steps through either door.
+pub(super) fn lighting(raid: &Raid, weather: f32) -> Vec3 {
+    let p = (raid.player - crate::library::CENTER).abs();
+    let hall = if raid.extracting() {
+        let depth = (crate::library::DOOR - p.y).min(crate::library::WING_EDGE - p.x);
+        smoothstep_f32(-1.5, 2.5, depth)
+    } else {
+        0.
+    };
+    let flash = (raid.muzzle_flash / 0.13).clamp(0., 1.);
+    vec3(weather, hall, flash * flash)
+}
 
 const RAW: [f32; 4] = [-2.; 4];
 const DARK: u32 = 0x17212a;
@@ -28,13 +51,15 @@ pub(super) fn muzzle(id: usize) -> Vec3 {
     ) * 0.001
 }
 
+#[derive(Clone, Copy)]
 struct Magazine {
     center: Vec3,
     size: Vec3,
     angle: f32,
 }
 
-fn magazine(id: usize, t: f32) -> Magazine {
+fn magazine(id: usize, load: Option<ReloadMotion>) -> Magazine {
+    let t = load.map_or(0., ReloadMotion::progress);
     let slide = smoothstep_f32(0.17, 0.46, t) - smoothstep_f32(0.54, 0.82, t);
     let bend = (slide * PI).sin();
     let (home, size, angle) = match id {
@@ -56,6 +81,14 @@ fn magazine(id: usize, t: f32) -> Magazine {
             0.09,
         ),
     };
+    if crate::armory::FIELD_GUNS.contains(&id) {
+        let seated = Magazine {
+            center: home,
+            size,
+            angle,
+        };
+        return load.map_or(seated, |m| transfer(seated, m));
+    }
     let movement = match id {
         9 => vec3(-119., -26., 0.),
         15 => vec3(-131., 144., -24.),
@@ -69,20 +102,6 @@ fn magazine(id: usize, t: f32) -> Magazine {
     }
 }
 
-pub(super) fn hand(pose: &WeaponPose, id: usize, reload: f32) -> Vec3 {
-    let world = |p| pose.origin + pose.rot * (p * (pose.scale * 0.001));
-    let home = match id {
-        3 => return world(LEFT + vec3(-17., -63., 140.)),
-        0..=9 | 34 => world(vec3(-33., -66., 97.)),
-        16 => world(vec3(-22., -84., -229.)),
-        _ => pose.grip_l - pose.rot * vec3(0.022, 0.026, 0.),
-    };
-    let reach = smoothstep_f32(0., 0.18, reload) - smoothstep_f32(0.82, 1., reload);
-    let mag = magazine(id, reload);
-    let grip = mag.center + vec3(-0.5 * mag.size.x - 13., -0.24 * mag.size.y, 0.);
-    home.lerp(world(grip), reach)
-}
-
 // The same parts are used in first person, the observer pass and inspect.
 struct Body<'a> {
     b: &'a mut VfxBatch,
@@ -90,6 +109,7 @@ struct Body<'a> {
     r: Quat,
     unit: f32,
     accent: u32,
+    featured: bool,
 }
 impl Body<'_> {
     fn point(&self, local: Vec3) -> Vec3 {
@@ -103,11 +123,15 @@ impl Body<'_> {
             self.point(p),
             size * self.unit,
             self.r * Quat::from_rotation_x(a),
-            RAW,
+            self.finish_rect(tint, p, size),
             c(tint),
         );
     }
     fn tube(&mut self, a: Vec3, b: Vec3, r: f32, s: f32, tint: u32) {
+        if self.featured {
+            self.rounded_tube(a, b, r, s, tint);
+            return;
+        }
         self.b.push_cyl_uv(
             self.point(a),
             self.point(b),
@@ -125,20 +149,34 @@ impl Body<'_> {
         self.barrel(y, z + w * 0.5, z - w * 0.5, r, r, tint)
     }
     fn grip(&mut self, z: f32) {
-        self.tilt(vec3(0., -62., z), vec3(59., 155., 79.), -0.14, GRIP);
-        for k in 0..4 {
-            self.tilt(
-                vec3(0., -52. - k as f32 * 20., z + k as f32 * 3.),
-                vec3(61., 8., 81.),
-                -0.14,
-                STEEL,
-            )
+        if self.featured {
+            let mut grip = Body {
+                b: self.b,
+                origin: self.origin + self.r * (vec3(0., -65., z) * self.unit),
+                r: self.r * Quat::from_rotation_x(-0.18),
+                unit: self.unit,
+                accent: self.accent,
+                featured: true,
+            };
+            grip.shell(Vec3::ZERO, vec3(55., 148., 76.), 13., GRIP);
+            grip.shell(vec3(0., -72., 0.), vec3(58., 12., 80.), 4., DARK);
+            grip.enamel(vec3(28., -5., 0.), 44., 91., -5., 0x18232b);
+        } else {
+            self.tilt(vec3(0., -62., z), vec3(59., 155., 79.), -0.14, GRIP);
+            for k in 0..4 {
+                self.tilt(
+                    vec3(0., -52. - k as f32 * 20., z + k as f32 * 3.),
+                    vec3(61., 8., 81.),
+                    -0.14,
+                    STEEL,
+                )
+            }
         }
         self.part(vec3(0., -49., z - 73.), vec3(31., 12., 91.), DARK);
         self.tilt(vec3(0., -23., z - 112.), vec3(31., 60., 12.), 0.18, DARK);
         self.tilt(vec3(0., -14., z - 67.), vec3(12., 43., 13.), -0.25, EDGE);
     }
-    fn feed(&mut self, id: usize, t: f32) {
+    fn feed(&mut self, id: usize, t: Option<ReloadMotion>) {
         let m = magazine(id, t);
         let p = m.center;
         let s = m.size;
@@ -195,7 +233,8 @@ impl Body<'_> {
                 }
                 self.tilt(p + dir * Vec3::Y * 16., vec3(80., 6., 393.), m.angle, STEEL)
             }
-            23 | 27 => {
+            23 | 24 => self.curved_mag(&m, id == 23),
+            27 => {
                 let mut cursor = p + dir * Vec3::Y * (s.y * 0.5);
                 for i in 0..4 {
                     let a = m.angle + (i as f32 - 1.5) * 0.145;
@@ -244,7 +283,7 @@ impl Body<'_> {
             }
         }
     }
-    fn pistol(&mut self, id: usize, load: f32) {
+    fn pistol(&mut self, id: usize, load: Option<ReloadMotion>) {
         let tip = -LENGTH[id];
         let heavy = matches!(id, 8 | 9);
         let front = match id {
@@ -470,7 +509,7 @@ impl Body<'_> {
         }
         self.shoulder_trim(rear);
     }
-    fn long(&mut self, id: usize, load: f32) {
+    fn long(&mut self, id: usize, load: Option<ReloadMotion>) {
         let sniper = id >= 30;
         let y = if sniper { 60. } else { 55. };
         let tip = -LENGTH[id];
@@ -484,52 +523,59 @@ impl Body<'_> {
         };
         let len = rear - front;
         let mid = (front + rear) * 0.5;
-        self.stock(id);
         self.grip(if sniper { 220. } else { 140. });
-        self.shell(vec3(0., 29., mid), vec3(w, 101., len), 11., self.accent);
-        self.shell(vec3(0., 75., mid), vec3(w - 12., 21., len + 4.), 7., STEEL);
-        self.part(vec3(0., 2., mid), vec3(w + 3., 14., len - 8.), GRIP);
-        self.shell(vec3(0., 45., mid + 23.), vec3(w + 4., 37., 110.), 5., DARK);
-        self.part(vec3(0., 47., mid + 38.), vec3(w + 6., 18., 73.), EDGE);
-        let side = w * 0.5;
-        self.enamel(vec3(side + 4., 47., mid + 27.), 42., 10., 0., STEEL);
-        self.enamel(vec3(side + 1., 16., mid), len - 26., 3., 0., STEEL);
-        self.enamel(vec3(side + 1., 45., front + 79.), 51., 16., 6., GRIP);
-        self.enamel(vec3(side + 2., 45., front + 69.), 16., 8., 4., BRASS);
-        for i in 0..3 {
-            self.enamel(
-                vec3(side + 2., 45., front + 84. + i as f32 * 6.),
-                3.,
-                8.,
-                4.,
-                EDGE,
-            );
-        }
-        self.shell(vec3(0., 84., rear - 18.), vec3(w - 20., 8., 33.), 3., DARK);
-        self.part(vec3(0., 88., rear - 18.), vec3(24., 2., 14.), STEEL);
-        self.part(vec3(0., 89., rear - 18.), vec3(12., 2., 4.), self.accent);
-        // Rails, lock pins and a pair of chevrons survive at hip-fire distance.
-        for k in 0..7 {
-            self.part(vec3(0., 88., 66. + k as f32 * 15.), vec3(48., 8., 9.), DARK)
-        }
-        for z in [front + 36., rear - 43.] {
-            self.tube(
-                vec3(-w * 0.5 - 2., 34., z),
-                vec3(w * 0.5 + 2., 34., z),
-                8.,
-                8.,
-                DARK,
-            );
-            self.tube(
-                vec3(-w * 0.5 - 2., 34., z),
-                vec3(-w * 0.5 - 3., 34., z),
-                8.,
-                0.,
-                EDGE,
-            );
-        }
-        for z in [104., 126.] {
-            self.tilt(vec3(0., 42., z), vec3(w + 3., 43., 11.), 0.32, GRIP)
+        match id {
+            23 => self.stamped_body(load),
+            12 | 24 => self.carbine_body(id, load.map_or(0., release)),
+            31 => self.precision_body(),
+            _ => {
+                self.stock(id);
+                self.shell(vec3(0., 29., mid), vec3(w, 101., len), 11., self.accent);
+                self.shell(vec3(0., 75., mid), vec3(w - 12., 21., len + 4.), 7., STEEL);
+                self.part(vec3(0., 2., mid), vec3(w + 3., 14., len - 8.), GRIP);
+                self.shell(vec3(0., 45., mid + 23.), vec3(w + 4., 37., 110.), 5., DARK);
+                self.part(vec3(0., 47., mid + 38.), vec3(w + 6., 18., 73.), EDGE);
+                let side = w * 0.5;
+                self.enamel(vec3(side + 4., 47., mid + 27.), 42., 10., 0., STEEL);
+                self.enamel(vec3(side + 1., 16., mid), len - 26., 3., 0., STEEL);
+                self.enamel(vec3(side + 1., 45., front + 79.), 51., 16., 6., GRIP);
+                self.enamel(vec3(side + 2., 45., front + 69.), 16., 8., 4., BRASS);
+                for i in 0..3 {
+                    self.enamel(
+                        vec3(side + 2., 45., front + 84. + i as f32 * 6.),
+                        3.,
+                        8.,
+                        4.,
+                        EDGE,
+                    );
+                }
+                self.shell(vec3(0., 84., rear - 18.), vec3(w - 20., 8., 33.), 3., DARK);
+                self.part(vec3(0., 88., rear - 18.), vec3(24., 2., 14.), STEEL);
+                self.part(vec3(0., 89., rear - 18.), vec3(12., 2., 4.), self.accent);
+                // Rails, lock pins and a pair of chevrons survive at hip-fire distance.
+                for k in 0..7 {
+                    self.part(vec3(0., 88., 66. + k as f32 * 15.), vec3(48., 8., 9.), DARK)
+                }
+                for z in [front + 36., rear - 43.] {
+                    self.tube(
+                        vec3(-w * 0.5 - 2., 34., z),
+                        vec3(w * 0.5 + 2., 34., z),
+                        8.,
+                        8.,
+                        DARK,
+                    );
+                    self.tube(
+                        vec3(-w * 0.5 - 2., 34., z),
+                        vec3(-w * 0.5 - 3., 34., z),
+                        8.,
+                        0.,
+                        EDGE,
+                    );
+                }
+                for z in [104., 126.] {
+                    self.tilt(vec3(0., 42., z), vec3(w + 3., 43., 11.), 0.32, GRIP)
+                }
+            }
         }
         let nose = if id == 25 || id == 13 {
             tip + 186.
@@ -559,7 +605,18 @@ impl Body<'_> {
             }
         } else {
             self.band(y, tip + 25., radius + 6., 50., STEEL);
-            self.band(y, tip + 41., radius + 8., 10., self.accent)
+            self.band(
+                y,
+                tip + 41.,
+                radius + 8.,
+                10.,
+                if self.featured { DARK } else { self.accent },
+            );
+            if self.featured {
+                for z in [13., 24., 35.] {
+                    self.band(y, tip + z, radius + 6.5, 4., GRIP);
+                }
+            }
         }
         self.barrel(y, tip, tip - 1., radius, 0., 0x0c131d);
         let guard = match id {
@@ -577,7 +634,11 @@ impl Body<'_> {
         };
         let z = (front + guard) * 0.5;
         let d = front - guard;
-        if matches!(id, 17 | 18 | 20) {
+        if matches!(id, 12 | 24) {
+            self.carbine_guard(id, front, guard);
+        } else if id == 23 {
+            self.wood_guard(front, guard);
+        } else if matches!(id, 17 | 18 | 20) {
             self.barrel(-5., front + 21., tip + 66., 22., 22., STEEL);
             self.barrel(-5., tip + 66., tip + 65., 22., 0., GRIP);
             self.part(vec3(0., -22., -257.), vec3(82., 78., 171.), self.accent);
@@ -633,7 +694,13 @@ impl Body<'_> {
             }
         }
         self.feed(id, load);
-        if sniper {
+        if matches!(id, 12 | 24) {
+            self.carbine_trim(id);
+        }
+        if id == 31 {
+            self.precision_trim();
+            self.precision_scope();
+        } else if sniper {
             self.scope(id)
         } else {
             self.sight(id)
@@ -641,13 +708,25 @@ impl Body<'_> {
     }
 }
 
-pub(super) fn paint(batch: &mut VfxBatch, pose: &WeaponPose, id: usize, reload: f32) {
+pub(super) fn paint(
+    batch: &mut VfxBatch,
+    pose: &WeaponPose,
+    id: usize,
+    reload: Option<ReloadMotion>,
+) {
     let mut gun = Body {
         b: batch,
         origin: pose.origin,
         r: pose.rot,
         unit: pose.scale * 0.001,
-        accent: GUNS[id].color,
+        accent: match id {
+            23 => 0xa85424,
+            24 => 0x455569,
+            31 => 0x607044,
+            12 => 0x334844,
+            _ => GUNS[id].color,
+        },
+        featured: crate::armory::FIELD_GUNS.contains(&id),
     };
     if matches!(id, 0..=9 | 34) {
         gun.pistol(id, reload);
@@ -665,8 +744,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outdoor_light_fades_into_the_hall_and_never_amplifies_a_flash() {
+        let mut g = Game::default();
+        g.start_extraction();
+        let r = &mut g.raid;
+        r.player = crate::library::CENTER;
+        assert_eq!(lighting(r, 2.), vec3(2., 1., 0.));
+        r.player.y -= crate::library::DOOR;
+        let blend = lighting(r, 1.).y;
+        assert!(blend > 0. && blend < 1.);
+        r.player.y -= 2.;
+        r.muzzle_flash = 0.15;
+        assert_eq!(lighting(r, 0.), vec3(0., 0., 1.));
+    }
+
+    #[test]
     fn armory_geometry_and_reload_share_a_pose() {
-        for id in 0..GUNS.len() {
+        for (id, gun) in GUNS.iter().enumerate() {
             let sniper = (30..=33).contains(&id);
             let k = if sniper {
                 FirearmKind::SniperRifle
@@ -684,15 +778,46 @@ mod tests {
                 optic: k.optic_local(),
                 pump_slide: 0.,
             };
-            let rest = hand(&pose, id, 0.);
-            assert!(rest.distance(hand(&pose, id, 1.)) < 0.001);
-            assert!(magazine(id, 0.).center.distance(magazine(id, 0.5).center) > 90.);
+            let at = |phase| {
+                let mut m = ReloadMotion::new(id, false);
+                m.elapsed = m.duration * phase;
+                Some(m)
+            };
+            let hand = |phase| support(&pose, id, at(phase)).palm;
+            let rest = hand(0.);
+            assert!(rest.distance(hand(1.)) < 0.001);
+            assert!(
+                magazine(id, None)
+                    .center
+                    .distance(magazine(id, at(0.5)).center)
+                    > 90.
+            );
             for phase in [0., 0.5, 1.] {
                 let mut b = VfxBatch::new_collector(None);
-                paint(&mut b, &pose, id, phase);
+                paint(&mut b, &pose, id, at(phase));
                 let meshes = b.finish_collected();
-                assert_eq!(meshes.len(), 1);
+                assert_eq!(meshes.len(), 1, "{} at {phase}", gun.name);
                 let mesh = &meshes[0];
+                if crate::armory::FIELD_GUNS.contains(&id) {
+                    if phase == 0. {
+                        eprintln!(
+                            "{}: {} vertices, {} indices",
+                            gun.name,
+                            mesh.vertices.len(),
+                            mesh.indices.len()
+                        );
+                    }
+                    assert!(mesh.vertices.iter().any(|v| v.uv.x < -3.5));
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .all(|v| v.normal.is_finite() && v.uv.is_finite())
+                    );
+                    if id == 23 || id == 31 {
+                        let tag = if id == 23 { 7. } else { 8. };
+                        assert!(mesh.vertices.iter().any(|v| (v.uv.x + tag).abs() < 0.4));
+                    }
+                }
                 assert!(mesh.vertices.iter().all(|v| v.position.is_finite()));
                 assert!(
                     mesh.indices

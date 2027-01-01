@@ -154,3 +154,79 @@ fn movement_reel_runs_then_catches_the_practice_ledge_repeatably() {
     assert_eq!((mantle, stride), (g.raid.mantle, g.raid.stride));
     assert_eq!(store, g.store);
 }
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn mp7_sprint_fire_ignores_a_stale_ctrl_and_still_allows_manual_crouch() {
+    use crate::controls::windows_keys::confirmed_ctrl;
+
+    let scene = campus::world();
+    let mut g = Game::default();
+    g.store.equip(12);
+    g.deploy_defense(0);
+    g.step_insertion(0., &scene, true);
+    let k = WEAPONS[0];
+    assert_eq!(g.raid.gun_id(k), Some(12));
+    g.raid.equipped_firearm = Some(k);
+    g.raid.equip_anim = 1.;
+    let ammo = g.raid.ammo[k.index()];
+    let start = g.p;
+    let wish = dir(g.yaw);
+    let mut injected = false;
+    for tick in 0..520 {
+        if tick % 20 == 0 {
+            g.nearby_solids(&scene);
+        }
+        let fired = ammo - g.raid.ammo[k.index()];
+        // Reproduce a stale key in the engine after the trigger is held.
+        let cached = fired >= 10;
+        injected |= cached;
+        g.set_combat_crouch(confirmed_ctrl(cached, false, 0, 0));
+        let speed = g.motion.speed(true) * 1.24 * g.raid.carry_pace();
+        g.velocity = chase::fps_velocity(g.velocity, wish, speed, g.motion.grounded, DT);
+        g.foot_step_with_input(DT, false, false, wish);
+        let live = LivePlayer {
+            pos: g.p,
+            h: g.h,
+            eye_h: g.h + g.motion.head_height(),
+            yaw: g.yaw,
+            face: g.face,
+            pitch: g.head_pitch,
+            speed: g.velocity.length(),
+            first_person: true,
+            cam_pos: xyz(g.p, g.h + g.motion.head_height()),
+            cam_fwd: xyz(wish, 0.),
+            cam_up: Vec3::Y,
+            cam_right: xyz(wish.perp(), 0.),
+            ..Default::default()
+        };
+        g.raid.advance_with_player(
+            DT,
+            Input {
+                fire: tick >= 54,
+                ..Default::default()
+            },
+            &scene.walls,
+            true,
+            Some(live),
+        );
+        g.head_pitch += g.raid.take_pitch_kick();
+        assert_eq!(g.motion.stance, traversal::Stance::Stand);
+        assert!((g.motion.head_height() - 1.66).abs() < 0.001);
+        if cached {
+            assert!(g.velocity.length() > 9., "{tick}: {:?}", g.velocity);
+        }
+        if ammo - g.raid.ammo[k.index()] == 40 {
+            break;
+        }
+    }
+    assert!(injected && g.p.distance(start) > 20.);
+    assert_eq!(ammo - g.raid.ammo[k.index()], 40);
+    for (ctrl, expected) in [(i16::MIN, 1.07), (0, 1.66)] {
+        for _ in 0..36 {
+            g.set_combat_crouch(confirmed_ctrl(true, false, ctrl, 0));
+            g.foot_step_with_input(DT, false, false, Vec2::ZERO);
+        }
+        assert!((g.motion.head_height() - expected).abs() < 0.001);
+    }
+}

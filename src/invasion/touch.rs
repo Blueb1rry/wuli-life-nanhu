@@ -1,23 +1,32 @@
-use super::FirearmKind;
+use super::{FirearmKind, reload::ReloadMotion};
+use crate::music::GunCue;
+
+struct Pending {
+    kind: FirearmKind,
+    // Ordinary mobile Invasion uses a reload delay but no armory model.
+    motion: Option<ReloadMotion>,
+    elapsed: f64,
+    cursor: usize,
+}
 
 // Ammo in the magazine is part of the game's existing total, not extra ammo.
 // Only actual shots advance the counter, so a rejected tap costs nothing.
 #[derive(Default)]
 pub(super) struct Magazine {
     used: [u16; FirearmKind::COUNT],
-    limits: [u16; FirearmKind::COUNT],
-    pending: Option<(FirearmKind, f32)>,
+    guns: [Option<usize>; FirearmKind::COUNT],
+    pending: Option<Pending>,
+    sounds: [Option<(usize, GunCue, f32)>; 11],
 }
 
 impl Magazine {
-    pub(super) fn set_capacity(&mut self, kind: FirearmKind, size: u16) {
-        self.limits[kind.index()] = size;
+    pub(super) fn set_gun(&mut self, kind: FirearmKind, id: usize) {
+        self.guns[kind.index()] = Some(id);
         self.used[kind.index()] = 0;
     }
     fn capacity(&self, kind: FirearmKind) -> u16 {
-        let override_size = self.limits[kind.index()];
-        if override_size > 0 {
-            return override_size;
+        if let Some(id) = self.guns[kind.index()] {
+            return crate::armory::GUNS[id].mag;
         }
         [30, 40, 8, 5, 60, 4, 1, 40][kind.index()]
     }
@@ -36,8 +45,28 @@ impl Magazine {
     pub(super) fn reloading(&self) -> bool {
         self.pending.is_some()
     }
-    pub(super) fn reload_remaining(&self) -> Option<f32> {
-        self.pending.map(|(_, remaining)| remaining)
+    pub(super) fn motion(&self) -> Option<ReloadMotion> {
+        self.pending.as_ref()?.motion
+    }
+    pub(super) fn take_sounds(&mut self) -> impl Iterator<Item = (usize, GunCue, f32)> + use<> {
+        std::mem::take(&mut self.sounds).into_iter().flatten()
+    }
+    pub(super) fn cancel(&mut self) {
+        self.pending = None;
+        self.sounds.fill(None);
+    }
+
+    // Start the empty reload on the shot tick. Late supplies and old saves
+    // use advance() instead, so an empty gun never invents a spent casing.
+    pub(super) fn after_shot(&mut self, kind: FirearmKind, total: u16) -> bool {
+        if total == 0 || self.counts(kind, total).0 != 0 {
+            return false;
+        }
+        self.advance(Some(kind), total, 0., false);
+        if let Some(m) = self.pending.as_mut().and_then(|p| p.motion.as_mut()) {
+            m.casing = m.id == 31;
+        }
+        true
     }
     pub(super) fn spent(&mut self, kind: FirearmKind) {
         let limit = self.capacity(kind);
@@ -52,28 +81,67 @@ impl Magazine {
         dt: f32,
         reload: bool,
     ) -> bool {
-        if let Some((kind, remaining)) = self.pending.take()
-            && equipped == Some(kind)
-        {
-            if remaining > dt {
-                self.pending = Some((kind, remaining - dt));
-                return false;
-            }
-            self.used[kind.index()] = 0;
+        let Some(kind) = equipped else {
+            self.cancel();
+            return true;
+        };
+        if self.pending.as_ref().is_some_and(|p| p.kind != kind) {
+            self.cancel();
         }
-        let Some(kind) = equipped else { return true };
         let (loaded, reserve) = self.counts(kind, total);
-        if reserve > 0 && (loaded == 0 || reload && loaded < self.capacity(kind)) {
-            self.pending = Some((kind, 0.9));
+        let mut step = dt;
+        if self.pending.is_none()
+            && reserve > 0
+            && (loaded == 0 || reload && loaded < self.capacity(kind))
+        {
+            let motion = self.guns[kind.index()].map(|id| {
+                let mut m = ReloadMotion::new(id, loaded == 0);
+                m.casing = false;
+                m
+            });
+            self.sounds.fill(None);
+            self.pending = Some(Pending {
+                kind,
+                motion,
+                elapsed: 0.,
+                cursor: 0,
+            });
+            // dt elapsed before this input was accepted.
+            step = 0.;
+        }
+        let Some(p) = &mut self.pending else {
+            return loaded > 0;
+        };
+        p.elapsed += f64::from(step);
+        let elapsed = p.elapsed as f32;
+        let duration = if let Some(m) = &mut p.motion {
+            m.elapsed = elapsed.min(m.duration);
+            for (at, cue) in m.events().skip(p.cursor) {
+                if elapsed + 1e-6 < at {
+                    break;
+                }
+                self.sounds[p.cursor] = Some((m.id, cue, (elapsed - at).max(0.)));
+                p.cursor += 1;
+            }
+            m.duration
+        } else {
+            0.9
+        };
+        if elapsed + 1e-6 < duration {
             return false;
         }
-        loaded > 0
+        self.pending = None;
+        self.used[kind.index()] = 0;
+        total > 0
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl super::Raid {
     pub(crate) fn touch_flags(&self) -> i32 {
+        // The weapon, vehicle and ammo fields occupy the entire flag word.
+        // -12 is notices, -13/-14 swimming, -15 the fitting room.
+        crate::controls::nanhu_touch(if self.scavenging() { -16 } else { -17 });
         // A finished round only needs the result controls. Bit 9 now gates retry.
         // For solo runs bits 4/5 identify defense and inventory mode, including results.
         let solo = (i32::from(self.defending()) << 4) | (i32::from(self.extracting()) << 5);

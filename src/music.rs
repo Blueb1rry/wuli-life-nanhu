@@ -1,11 +1,14 @@
 //! One soundtrack per application, independent of fast travel or restarting a round.
 use super::*;
 mod arsenal;
+mod firearms;
 mod foley;
 mod footsteps;
+mod mechanics;
 use foley::recording;
 mod sniper;
 mod steel;
+pub(crate) use firearms::GunCue;
 const DEFAULT_VOLUME: u8 = 8;
 const LIMIT: u8 = 30;
 pub(crate) const TRACK_COUNT: u8 = 2;
@@ -65,6 +68,7 @@ struct Output {
     sink: rodio::Sink,
     active_track: u8,
     motor: Option<rodio::Sink>,
+    wind: Option<rodio::Sink>,
     handle: rodio::OutputStreamHandle,
     _stream: rodio::OutputStream,
 }
@@ -89,11 +93,34 @@ impl Output {
         }
         Some(Self {
             motor: rodio::Sink::try_new(&handle).ok(),
+            wind: None,
             handle,
             sink,
             active_track: track % TRACK_COUNT,
             _stream: stream,
         })
+    }
+    fn wind(&mut self, gain: f32) {
+        use rodio::Source;
+        if gain <= 0. {
+            if let Some(sink) = &self.wind {
+                sink.pause();
+            }
+            return;
+        }
+        if self.wind.is_none()
+            && let Ok(sink) = rodio::Sink::try_new(&self.handle)
+        {
+            sink.set_volume(0.);
+            sink.append(
+                rodio::buffer::SamplesBuffer::new(1, WIND_RATE, wind_loop()).repeat_infinite(),
+            );
+            self.wind = Some(sink);
+        }
+        if let Some(sink) = &self.wind {
+            sink.set_volume(gain);
+            sink.play();
+        }
     }
     fn switch_track(&mut self, track: u8, gain: f32) {
         let next = track % TRACK_COUNT;
@@ -161,34 +188,51 @@ impl Output {
 }
 
 #[cfg(target_arch = "wasm32")]
-struct Output(Vec<f32>);
+struct Output {
+    motor: Vec<f32>,
+    wind: Vec<f32>,
+}
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     fn nanhu_music(gain: f32, enabled: i32, track: i32) -> i32;
     fn nanhu_thump(data: *const f32, count: usize, rate: u32);
+    fn nanhu_wind(data: *const f32, count: usize, rate: u32, gain: f32);
     fn nanhu_motor(data: *const f32, count: usize, rate: u32, gain: f32, speed: f32);
 }
 #[cfg(target_arch = "wasm32")]
 impl Output {
     fn open(_track: u8) -> Option<Self> {
-        Some(Self(Vec::new()))
+        Some(Self {
+            motor: Vec::new(),
+            wind: Vec::new(),
+        })
     }
     fn switch_track(&mut self, _track: u8, _gain: f32) {}
-    fn reset_drive(&mut self) {
-        // The Web Audio adapter stops its loop immediately on zero gain.
-        unsafe { nanhu_motor(self.0.as_ptr(), self.0.len(), RATE, 0., 1.) }
-        self.0.clear();
-    }
-    fn drive(&mut self, gain: f32, speed: f32, waveform: fn() -> Vec<f32>) {
-        if self.0.is_empty() {
+    fn wind(&mut self, gain: f32) {
+        if self.wind.is_empty() {
             if gain <= 0. {
                 return;
             }
-            self.0 = waveform();
+            self.wind = wind_loop();
+        }
+        // The adapter copies once on start. The helicopter owns its own loop.
+        unsafe { nanhu_wind(self.wind.as_ptr(), self.wind.len(), WIND_RATE, gain) }
+    }
+    fn reset_drive(&mut self) {
+        // The Web Audio adapter stops its loop immediately on zero gain.
+        unsafe { nanhu_motor(self.motor.as_ptr(), self.motor.len(), RATE, 0., 1.) }
+        self.motor.clear();
+    }
+    fn drive(&mut self, gain: f32, speed: f32, waveform: fn() -> Vec<f32>) {
+        if self.motor.is_empty() {
+            if gain <= 0. {
+                return;
+            }
+            self.motor = waveform();
         }
         // The browser copies the PCM only when starting a new loop.
-        unsafe { nanhu_motor(self.0.as_ptr(), self.0.len(), RATE, gain, speed) }
+        unsafe { nanhu_motor(self.motor.as_ptr(), self.motor.len(), RATE, gain, speed) }
     }
     fn thump(&self, samples: Vec<f32>) {
         self.play_pcm(samples, RATE);
@@ -204,6 +248,24 @@ impl Output {
 }
 
 const RATE: u32 = 24000;
+const WIND_RATE: u32 = 16000;
+fn wind_loop() -> Vec<f32> {
+    decode_ulaw(
+        include_bytes!("../assets/foley/plaza/leaves.ulaw"),
+        1.,
+        false,
+    )
+}
+
+// Smooth the change at the library threshold. Pause and mute take effect
+// immediately, and helicopter/bike pitch changes never affect the trees.
+fn wind_level(previous: f32, dt: f32, gain: f32, indoors: bool) -> f32 {
+    if gain <= 0. {
+        return 0.;
+    }
+    let target = foley::effect_gain(gain) * if indoors { 0.011 } else { 0.065 };
+    previous + (target - previous) * (1. - (-dt.clamp(0., 0.1) * 4.8).exp())
+}
 const LAUGH_RATE: u32 = 16000;
 const LAUGH_SHORT_BYTES: usize = 25600; // 1.6s chuckle slice at 16 kHz
 const FROG_LAUGH_ULAW: &[u8] = include_bytes!("../assets/frog_laugh.ulaw");
@@ -513,6 +575,8 @@ pub struct Music {
     available: bool,
     drive_voice: DriveVoice,
     footsteps: footsteps::Tracker,
+    wind_gain: f32,
+    hit_take: usize,
 }
 impl Music {
     pub fn new(scripted: bool) -> Self {
@@ -526,6 +590,8 @@ impl Music {
             available: output.is_some(),
             drive_voice: DriveVoice::Electric,
             footsteps: footsteps::Tracker::default(),
+            wind_gain: 0.,
+            hit_take: 0,
             tried_output: scripted || has_track,
             mix: Mix::default(),
             track: 0,
@@ -607,7 +673,10 @@ impl Music {
         let impact = std::mem::take(&mut g.raid.sound);
         let hit_sfx = std::mem::take(&mut g.raid.hit_sfx);
         let solo = g.raid.extracting();
-        let handling = g.raid.sniper_handling();
+        let handling = g.raid.gun_handling();
+        // Drain even during mute and pause. A stalled frame can advance
+        // through several contacts, including a shot on the final frame.
+        let reload = g.raid.take_reload_sounds();
         let blade = g.raid.take_blade_sound();
         let bolt = if solo { g.raid.take_bolt_sound() } else { 0 };
         let sniper_cue = solo && matches!(hit_sfx, SNIPER_HIT | SNIPER_KILL | SNIPER_SURFACE);
@@ -660,6 +729,14 @@ impl Music {
                 output.thump(contact);
             }
             let gain = (self.mix.gain * 3.).min(0.54);
+            let outdoors = solo && g.mode == PlayMode::Invasion && !g.map && !g.raid.finished();
+            self.wind_gain = wind_level(
+                self.wind_gain,
+                get_frame_time(),
+                if outdoors { gain } else { 0. },
+                solo && g.raid.sniper_report().0,
+            );
+            output.wind(self.wind_gain);
             if self.mix.gain > 0. && !g.map {
                 if blade != 0 {
                     output.thump(blade_cue(blade, gain));
@@ -680,20 +757,35 @@ impl Music {
                             output.thump(sniper::surface(surface, gain));
                         }
                     } else {
-                        output.thump(sniper::confirmation(hit_sfx == SNIPER_KILL, gain));
+                        output.thump(sniper::confirmation(
+                            hit_sfx == SNIPER_KILL,
+                            gain,
+                            self.hit_take,
+                        ));
+                        self.hit_take = (self.hit_take + 1) % 3;
                     }
-                } else if let Some(surface) = surface {
+                } else if let Some(surface) = surface
+                    && !(solo && hit_sfx > 0 && surface == invasion::ImpactSound::Target)
+                {
                     output.thump(if solo {
                         foley::impact(surface, gain)
                     } else {
                         impact_sound(surface, gain)
                     });
                 }
-                if handling > 0 && shot.is_none() && !paused && !g.raid.finished() {
-                    output.thump(sniper::handling(handling, gain));
-                }
-                if matches!(bolt, 1 | 2) {
-                    output.thump(sniper::bolt(bolt == 2, gain));
+                if !paused && !g.raid.finished() {
+                    if let Some((id, cue)) = handling {
+                        output.thump(firearms::handling(id, cue, gain));
+                    }
+                    for (id, cue, late) in reload {
+                        output.thump(mechanics::reload_sound(id, cue, late, gain));
+                    }
+                    if bolt & 1 != 0 {
+                        output.thump(sniper::bolt(false, gain));
+                    }
+                    if bolt & 2 != 0 {
+                        output.thump(sniper::bolt(true, gain));
+                    }
                 }
             }
             if impact > 0. && self.mix.gain > 0. {
@@ -701,7 +793,9 @@ impl Music {
             }
             if !sniper_cue && hit_sfx > 0 && self.mix.gain > 0. && !g.map {
                 output.thump(if solo {
-                    foley::hit(hit_sfx >= 2, gain)
+                    let clip = foley::hit(hit_sfx >= 2, gain, self.hit_take);
+                    self.hit_take = (self.hit_take + 1) % 3;
+                    clip
                 } else {
                     combat_tick_sound(hit_sfx, (self.mix.gain * 2.4).min(0.85))
                 });
@@ -739,6 +833,24 @@ impl Music {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn courtyard_loop_survives_the_seam_and_ducks_inside() {
+        let sound = wind_loop();
+        assert_eq!(sound.len(), WIND_RATE as usize * 24);
+        assert!((sound[0] - sound[sound.len() - 1]).abs() < 0.10);
+        assert!(sound.iter().all(|v| v.abs() < 0.8));
+        for second in sound.as_chunks::<16000>().0 {
+            let power = second.iter().map(|v| v * v).sum::<f32>() / 16000.;
+            assert!((0.005..0.06).contains(&power));
+        }
+        let ramp = |gain, indoor| (0..60).fold(gain, |x, _| wind_level(x, 1. / 60., 0.24, indoor));
+        let plaza = ramp(0., false);
+        let hall = ramp(plaza, true);
+        assert!(plaza > 0.04 && hall > 0. && hall < plaza * 0.2);
+        assert!(wind_level(plaza, 0.016, 0.24, true) > plaza * 0.9);
+        assert_eq!(wind_level(plaza, 0.016, 0., false), 0.);
+    }
+
     #[test]
     fn butterfly_cues_are_short_separate_and_leave_mix_headroom() {
         let peak = |x: &[f32]| x.iter().fold(0.0_f32, |p, s| p.max(s.abs()));

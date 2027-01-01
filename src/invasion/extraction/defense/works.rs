@@ -1,4 +1,4 @@
-//! Build costs are local to this sortie. A tower owns both its position and cooldown.
+//! Use the same currency for the shop and field equipment. A tower owns both its position and cooldown.
 use super::*;
 
 pub(in crate::invasion::extraction) const NAMES: [&str; 11] = [
@@ -14,7 +14,8 @@ pub(in crate::invasion::extraction) const NAMES: [&str; 11] = [
     "小蛋蛋车",
     "广场门禁",
 ];
-pub(super) const COST: [u32; 11] = [2, 4, 4, 3, 3, 2, 3, 3, 4, 5, 2];
+pub(super) const COST: [u32; 11] = [500, 1000, 1000, 750, 750, 500, 750, 750, 1000, 1250, 500];
+pub(super) const GRANT: u32 = 1000;
 
 // The turnstile's outer posts sit three metres either side of its centre.
 pub(super) fn half_width(kind: usize) -> f32 {
@@ -28,14 +29,14 @@ pub(super) fn half_width(kind: usize) -> f32 {
 
 pub(super) const HELP: [&str; 11] = [
     "经过时减速，高级带可颠退",
-    "自动发射图书，优先拦截前排",
+    "自动拦截前排，升级可破甲",
     "朝箭头方向吹风，击退来敌",
     "范围停步，按 6 震退广场来敌",
     "周期花粉伤害，减速时加倍",
     "拦下前排，耐久每波恢复",
     "试吃后停步并打断蓄力",
     "靠近时恢复生命并抢修馆藏",
-    "将前排送回上一个路段",
+    "送回前排，重装和首领免疫",
     "接走一只普通兵，送回主楼",
     "定期大范围减速",
 ];
@@ -46,7 +47,7 @@ pub(super) const PERKS: [(&str, &str); 11] = [
     ("工交车", "附近三种工事联动提速"),
     ("厚德博学", "本局武器伤害 +20%"),
     ("校门口见", "校门和校车冷却缩短"),
-    ("经费到账", "立即获得 4 点建设经费"),
+    ("奖金到账", "立即获得 1000 现金"),
     ("紧急修缮", "恢复 30% 图书馆控制权"),
     ("追求卓越", "所有工事等级上限 +1"),
     ("应急供电", "下波工事充能速度 +50%"),
@@ -61,6 +62,7 @@ pub(in crate::invasion::extraction) struct Tower {
     pub(super) flash: f32,
     pub(super) shot: Option<(u32, Vec2)>,
     pub(super) reload: f32,
+    pub(super) linked: bool,
     uses: u8,
 }
 impl Tower {
@@ -73,6 +75,7 @@ impl Tower {
             flash: 0.,
             shot: None,
             reload: 0.,
+            linked: false,
             uses: 0,
         }
     }
@@ -98,31 +101,43 @@ impl Tower {
 }
 
 impl Defense {
+    // Lifetime net is for the results screen only. Never reapply it to the
+    // wallet: earlier waves may already have funded purchases in the shop.
+    pub(in crate::invasion::extraction) fn net(&self, earnings: u32) -> i64 {
+        let invested = self
+            .towers
+            .iter()
+            .map(|b| i64::from(COST[b.kind]) * i64::from(b.level))
+            .sum::<i64>();
+        i64::from(earnings) + i64::from(self.grants) * i64::from(GRANT) - invested
+    }
     pub(super) fn max_level(&self) -> u8 {
         3 + self.bonuses[8]
     }
-    pub(super) fn reward(&mut self, kills: u32) {
-        if self.wave > self.cleared && self.wave > 1 && !self.breached {
+    pub(super) fn record_clear(&mut self, kills: usize) {
+        if self.wave <= self.cleared {
+            return;
+        }
+        if self.wave > 1 && !self.breached {
             self.flawless += 1;
         }
         self.cleared = self.wave;
-        self.kills_at_clear = kills as usize;
+        self.kills_at_clear = kills;
+    }
+    pub(super) fn reward(&mut self, kills: u32) {
+        self.record_clear(kills as usize);
         self.break_time = BREAK;
         self.surge = None;
-        self.points = self.points.saturating_add(if self.wave == 1 {
-            6
-        } else if self.wave.is_multiple_of(5) {
-            5
-        } else {
-            3
-        });
         self.plan.new_break(self.wave, kills, self.bonuses, self.hp);
     }
     pub(super) fn pick(&mut self, index: usize) {
         if let Some(choices) = self.plan.choices.take() {
             let i = choices[index];
             match i {
-                6 => self.points = self.points.saturating_add(4),
+                6 => {
+                    self.grants = self.grants.saturating_add(1);
+                    self.cash = self.cash.saturating_add(GRANT);
+                }
                 7 => self.hp = (self.hp + 30.).min(100.),
                 9 | 10 => self.surge = Some(i),
                 _ => self.bonuses[i] += 1,
@@ -147,7 +162,16 @@ impl Defense {
         player: Vec2,
         life: &mut f32,
     ) -> Vec<(u32, f32)> {
+        for r in &mut self.runners {
+            r.guard.tick(dt, self.relaxed);
+        }
         let mut hits = Vec::new();
+        let mut hit = |r: &mut Runner, f: &MiniFrog, power, level| {
+            let damage = r.tower_damage(power, level, f.max_hp, self.wave, self.relaxed);
+            if damage > 0. {
+                hits.push((f.id, damage));
+            }
+        };
         // Apply slow fields before pollen damage regardless of purchase order.
         let count = self.towers.len();
         for (i, slow_pass) in (0..count)
@@ -157,42 +181,54 @@ impl Defense {
             if matches!(self.towers[i].kind, 0 | 10) != slow_pass {
                 continue;
             }
-            let link = if self.bonuses[3] > 0 && self.linked(i) {
+            let link = if self.towers[i].linked {
                 1. + self.bonuses[3] as f32 * 0.25
             } else {
                 1.
             };
             let b = &mut self.towers[i];
+            let jammed = self.command.jammed(b.p);
             let lv = b.level as f32;
             let boost = match b.kind {
                 2 | 3 => self.bonuses[2],
                 8 | 9 => self.bonuses[5],
                 _ => 0,
             } as f32;
-            b.reload = (b.reload
-                - dt * if self.surge == Some(9) { 1.5 } else { 1. } * link * (1. + boost * 0.24))
-                .max(0.);
+            if !jammed {
+                b.reload = (b.reload
+                    - dt * if self.surge == Some(9) { 1.5 } else { 1. }
+                        * link
+                        * (1. + boost * 0.24))
+                    .max(0.);
+            }
             b.flash = (b.flash - dt).max(0.);
             if let Some((id, pos)) = &mut b.shot {
-                if let Some(target) = actors.iter().find(|f| f.id == *id) {
+                let target = actors.iter().find(|f| f.id == *id);
+                if let Some(target) = target {
                     *pos = target.pos;
                 }
                 if b.flash <= 0. {
                     let power = 18. + 8. * lv;
-                    hits.push((*id, power));
+                    if let Some(f) = target
+                        && let Some(r) = self.runners.iter_mut().find(|r| r.id == *id)
+                    {
+                        hit(r, f, power, b.level);
+                    }
                     for f in actors
                         .iter()
                         .filter(|f| f.id != *id && f.pos.distance_squared(*pos) < 81.)
                         .take(self.bonuses[1] as usize)
                     {
-                        hits.push((f.id, power * 0.65));
+                        if let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) {
+                            hit(r, f, power * 0.65, b.level);
+                        }
                     }
                     b.shot = None;
                 }
             }
             // A fully upgraded or linked book launcher can recharge before
             // impact. It must not overwrite the projectile already in flight.
-            if b.reload > 0. || b.shot.is_some() {
+            if jammed || b.reload > 0. || b.shot.is_some() {
                 continue;
             }
             if b.kind == 7 {
@@ -223,50 +259,50 @@ impl Defense {
                 let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) else {
                     continue;
                 };
-                let boss = r.troop == Troop::Boss;
-                let resist = if boss { 0.25 } else { 1. };
                 let cooldown = match b.kind {
                     0 | 10 => {
                         r.slow = r
                             .slow
                             .max((2.2 + 0.4 * lv) * (1. + 0.35 * self.bonuses[0] as f32));
                         if b.kind == 0 && lv >= 3. {
-                            r.recoil = r.recoil.max(0.13 * resist);
+                            r.tower_control(0.13, 0.);
                         }
                         if b.kind == 10 { 3. } else { 1.45 }
                     }
                     2 => {
-                        r.recoil = r.recoil.max((0.43 + lv * 0.13) * resist);
+                        r.tower_control(0.43 + lv * 0.13, 0.);
                         5.
                     }
                     3 => {
-                        r.delay = r.delay.max((0.82 + lv * 0.36) * resist);
+                        r.tower_control(0., 0.82 + lv * 0.36);
                         6.5
                     }
                     4 => {
-                        hits.push((f.id, (6. + lv * 3.) * if r.slow > 0. { 2. } else { 1. }));
+                        let power = (6. + lv * 3.) * if r.slow > 0. { 2. } else { 1. };
+                        hit(r, f, power, b.level);
                         1.65
                     }
                     5 => {
                         if b.uses >= 3 + b.level * 2 {
                             break;
                         }
+                        // An immune target neither spends a charge nor gets
+                        // a fresh assist every frame while the bike is ready.
+                        if r.hold_factor() == 0. {
+                            continue;
+                        }
+                        r.tower_control(0., 1.4 + lv * 0.4);
                         b.uses += 1;
-                        r.delay = r.delay.max((1.4 + lv * 0.4) * resist);
                         0.7
                     }
                     6 => {
-                        r.windup = 0.;
-                        r.delay = r.delay.max((1. + lv * 0.38) * resist);
+                        if r.tower_control(0., 1. + lv * 0.38) {
+                            r.windup = 0.;
+                        }
                         4.5
                     }
                     8 | 9 => {
-                        if r.resolve < 0.
-                            || b.uses > b.level
-                            || boss
-                            || r.step == 0
-                            || (b.kind == 9 && f.elite)
-                        {
+                        if !r.transportable() || b.uses > b.level || f.elite {
                             continue;
                         }
                         b.uses += 1;

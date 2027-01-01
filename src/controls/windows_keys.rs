@@ -60,7 +60,30 @@ unsafe extern "system" {
 }
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetKeyState(key: i32) -> i16;
     fn MapVirtualKeyW(code: u32, mode: u32) -> u32;
+}
+
+// Read only the two crouch modifiers, from this game's own input queue.
+// A missing or mismatched key-up must not leave a cached Ctrl held forever.
+pub(super) fn crouch_held(left: bool, right: bool) -> bool {
+    const VK_LCONTROL: i32 = 0xa2;
+    const VK_RCONTROL: i32 = 0xa3;
+    (left || right) && super::focused() && {
+        // SAFETY: Both virtual-key codes are valid, with no pointer arguments.
+        unsafe {
+            confirmed_ctrl(
+                left,
+                right,
+                GetKeyState(VK_LCONTROL),
+                GetKeyState(VK_RCONTROL),
+            )
+        }
+    }
+}
+
+pub(crate) fn confirmed_ctrl(left: bool, right: bool, native_left: i16, native_right: i16) -> bool {
+    (left && native_left < 0) || (right && native_right < 0)
 }
 
 pub(crate) fn attach() -> bool {
@@ -119,6 +142,17 @@ unsafe extern "system" fn game_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crouch_requires_a_matching_held_modifier() {
+        assert!(!confirmed_ctrl(false, false, i16::MIN, i16::MIN));
+        assert!(!confirmed_ctrl(true, false, 0, 0));
+        assert!(!confirmed_ctrl(false, true, 0, 1));
+        assert!(!confirmed_ctrl(true, false, 0, i16::MIN));
+        assert!(confirmed_ctrl(true, false, i16::MIN, 0));
+        assert!(confirmed_ctrl(false, true, 0, i16::MIN));
+        assert!(confirmed_ctrl(true, true, 0, i16::MIN));
+    }
 
     #[test]
     fn candidate_commit_and_cancel_do_not_close_the_editor() {

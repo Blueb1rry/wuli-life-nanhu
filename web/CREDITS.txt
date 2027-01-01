@@ -43,3 +43,21 @@ https://creativecommons.org/publicdomain/zero/1.0/
 图书馆攻防与守馆布防贡献者
 Blueberry（Blueb1rry） · https://github.com/Blueb1rry
 https://github.com/Liunian520/wuli-life-nanhu/pull/29
+
+# 南湖四枪模型及表面贴图
+
+Weathered AK47 — Mik Santos
+https://sketchfab.com/3d-models/weathered-ak47-c95a94e9c68340ff8b0ea49dc3ff81c2
+
+M4A4 carbine pbr ( free model ) — javadbayat
+https://sketchfab.com/3d-models/m4a4-carbine-pbr-free-model-7db8ad6ac71d4c0a8df13850d6d01338
+
+H&K MP7 A1 — Steve Henry
+https://sketchfab.com/3d-models/hk-mp7-a1-27cd4b48fb14451c86adad4c559082d6
+
+awp — Diamonddogkz
+https://sketchfab.com/3d-models/awp-e71960ca677b48bfab07c8f0409ef917
+
+四件作品均采用 Creative Commons Attribution 4.0 International (CC BY 4.0) 许可。
+https://creativecommons.org/licenses/by/4.0/
+改动包括选择与组装配件、调整比例和坐标、拆分活动件、转换网格及材质、重排贴图、绑定动作与适配游戏光照。以上第三方作品保留其原许可。

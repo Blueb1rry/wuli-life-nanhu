@@ -3,6 +3,121 @@
 use super::*;
 
 impl Hand {
+    // Turn the support fingers from a fore-end cradle onto a vertical
+    // magazine. Rotate the knuckle line with the object before adjusting
+    // the curl, so that adjacent fingers do not pass through one another.
+    pub(in crate::invasion::vfx) fn hold_magazine(
+        &mut self,
+        pose: &WeaponPose,
+        palm: Vec3,
+        grip: f32,
+        pitch: f32,
+        press: f32,
+    ) {
+        if grip <= 0. && press <= 0. {
+            return;
+        }
+        let frame = pose.rot * Quat::from_rotation_x((PI * 0.5 + pitch) * grip);
+        let local = pose.rot.conjugate();
+        let contact =
+            |p: Vec3, goal: Vec3| palm + frame * (local * (p - palm)).lerp(goal * 0.001, grip);
+        for (i, finger) in self.fingers.iter_mut().enumerate() {
+            let j = i as f32;
+            let z = (j - 1.5) * 18.;
+            for (point, end) in finger.iter_mut().zip([
+                vec3(2., -20., z),
+                vec3(14., -42., z),
+                vec3(39., -45., z),
+                vec3(59., -34. + j, z),
+            ]) {
+                *point = contact(*point, end);
+            }
+        }
+        for (point, end) in self.thumb.iter_mut().zip([
+            vec3(-18., 3., -5.),
+            vec3(-8., 29., -16.),
+            vec3(8., 45., -24.),
+            vec3(32., 44., -28.),
+        ]) {
+            *point = contact(*point, end);
+        }
+        // The thumb reaches the paddle on the receiver, then clears it
+        // before the fingers wrap around the fore-end again.
+        for (point, end) in self.thumb.iter_mut().zip([
+            vec3(-9., 3., 19.),
+            vec3(3., 23., 14.),
+            vec3(17., 35., 14.),
+            vec3(35., 37., 16.),
+        ]) {
+            *point = point.lerp(palm + pose.rot * (end * 0.001), press);
+        }
+    }
+    pub(in crate::invasion::vfx) fn hold_bolt(
+        &mut self,
+        pose: &WeaponPose,
+        knob: Vec3,
+        touch: f32,
+    ) {
+        if touch <= 0. {
+            return;
+        }
+        let bend =
+            |p: &mut Vec3, target: Vec3| *p = p.lerp(knob + pose.rot * (target * 0.001), touch);
+        for (j, finger) in self.fingers.iter_mut().enumerate() {
+            let y = 24. - j as f32 * 16.;
+            for (point, goal) in finger.iter_mut().zip([
+                vec3(36., y, -5.),
+                vec3(17., y, -31.),
+                vec3(-8., y, -29.),
+                vec3(-19., y, -15.),
+            ]) {
+                bend(point, goal);
+            }
+        }
+        for (point, goal) in self.thumb.iter_mut().zip([
+            vec3(18., 1., 39.),
+            vec3(7., 19., 26.),
+            vec3(-12., 22., 14.),
+            vec3(-16., 20., -1.),
+        ]) {
+            bend(point, goal);
+        }
+    }
+
+    // Pronate about the long axis as a unit. Interpolating two opposing
+    // fingertip poses directly would collapse the hand halfway through.
+    pub(in crate::invasion::vfx) fn turn_over(&mut self, pose: &WeaponPose, p: Vec3, over: f32) {
+        if over <= 0. {
+            return;
+        }
+        let local = pose.rot.conjugate();
+        let rot = pose.rot * Quat::from_rotation_x(PI * over);
+        let turn = |v: Vec3, end: Vec3| p + rot * (local * (v - p)).lerp(end * 0.001, over);
+        for (i, finger) in self.fingers.iter_mut().enumerate() {
+            let j = i as f32;
+            let z = (j - 1.5) * 19.;
+            for (point, goal) in finger.iter_mut().zip([
+                vec3(6. - 1.5 * j, -17., z),
+                vec3(32. - 2. * j, 8., z + 1.),
+                vec3(39. - 2. * j, 33. - 2. * j, z),
+                vec3(37. - 2. * j, 51. - 4. * j, z - 1.),
+            ]) {
+                *point = turn(*point, goal);
+            }
+        }
+        for (point, goal) in self.thumb.iter_mut().zip([
+            vec3(-41., -18., -14.),
+            vec3(-25., -28., -40.),
+            vec3(-7., -26., -58.),
+            vec3(8., -16., -68.),
+        ]) {
+            *point = turn(*point, goal);
+        }
+        self.wrist = self
+            .wrist
+            .lerp(p + pose.rot * vec3(-0.065, 0.037, 0.039), over);
+    }
+
     pub(in crate::invasion::vfx) fn free(p: Vec3, cam: Frame, motion: f32) -> Self {
         // Relaxed guard. Rotate the metacarpals together and bend each digit
         // about its own joints so breathing never stretches a fingertip.
@@ -142,6 +257,33 @@ impl Hand {
         }
     }
 
+    // Wrap around the four scallops of the field dagger. The thumb
+    // closes across the index and middle fingers on the near scale.
+    fn dagger_grip(center: Vec3, f: Frame) -> Self {
+        let at = |x, y, z| center + f.at(x, y, z);
+        let fingers = std::array::from_fn(|i| {
+            let y = 33. - i as f32 * 20.;
+            let z = [-1., -4., -1., 6.][i];
+            [
+                at([33., 34., 32., 29.][i], y, z),
+                at(16., y - 3., -24.),
+                at([-11., -13., -12., -9.][i], y - 4., -23.),
+                at(-22., y - 5., [-4., -1., -3., -7.][i]),
+            ]
+        });
+        Self {
+            wrist: at(17., -33., 69.),
+            right: true,
+            fingers,
+            thumb: [
+                at(9., 11., 41.),
+                at(-13., 30., 31.),
+                at(-31., 31., 12.),
+                at(-36., 14., -7.),
+            ],
+        }
+    }
+
     fn grip(p: Vec3, wrist: Vec3, f: Frame, right: bool, pinch: Option<(Vec3, f32)>) -> Self {
         let at = |x, y, z| p + f.at(x, y, z);
         let fingers = std::array::from_fn(|i| {
@@ -213,6 +355,9 @@ impl Hand {
         let f = Frame::grip(pose);
         if let Some(k) = blade {
             let m = k.flourish;
+            if right && k.kind == 0 {
+                return Self::dagger_grip(pose.origin, f);
+            }
             if right && matches!(k.kind, 7 | 14) {
                 return Self::hook(pose, m.release);
             }

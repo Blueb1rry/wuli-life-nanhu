@@ -1,7 +1,9 @@
 //! Deployment removes the actual loadout exactly once. Unused supplies
 //! only return after extraction, never on pause, abort or a failed attempt.
 use super::*;
-use crate::armory::{Bag, DEFAULT_GUNS, GUNS};
+#[cfg(test)]
+use crate::armory::GUNS;
+use crate::armory::{Bag, DEFAULT_GUNS};
 
 #[derive(Default)]
 pub(super) struct FieldKit {
@@ -36,12 +38,10 @@ impl Game {
         let Some(mut bag) = s.kit.bag.take() else {
             return;
         };
-        if let Some(d) = &s.defense {
-            // Cashing out and either loss all pass through the same single-use
-            // kit settlement. A pause, abandoned run or solo sortie cannot post.
-            self.extraction_bank = bank;
-            let score = d.score(raid.mini_frogs_defeated);
-            self.lb.submit_defense(score, raid.fight_duration_ms());
+        if s.defense.is_some() {
+            // Taking the issued bag above makes both score and wallet settlement
+            // single-use, whether the player retired or lost the defense.
+            self.finish_guard(bank);
             return;
         }
         if !won {
@@ -108,6 +108,45 @@ impl Game {
             }
         }
     }
+    /// Rebuild each 30 Hz camera sample from the same loadout. Live fire and
+    /// reload share the normal sortie update, without mutating the warehouse.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reload_reel(&mut self, id: usize, empty: bool, frame: usize) {
+        use crate::armory::Armory;
+        self.start_extraction();
+        let mut stash = Armory::default();
+        stash.guns[id] = 1;
+        stash.equip(id);
+        let r = &mut self.raid;
+        r.apply_kit(stash.issue());
+        let k = WEAPONS[crate::armory::slot(id)];
+        r.equipped_firearm = Some(k);
+        r.equip_anim = 1.;
+        let run = r.sortie.as_mut().unwrap();
+        run.notice_time = 0.;
+        run.landing = None;
+        let idx = k.index();
+        let (full, _) = r.magazine.counts(k, r.ammo[idx]);
+        let spent = if empty { full - 1 } else { 1 };
+        r.magazine.preserve_loaded(k, full - spent);
+        r.ammo[idx] -= spent;
+        let dt = 1. / 120.;
+        let ready = (reload::ReloadMotion::new(id, empty).duration * 120.).round() as usize;
+        let start = 36;
+        for tick in 0..=frame * 4 {
+            r.advance_with_player(
+                dt,
+                Input {
+                    fire: (tick == start && empty) || tick == start + ready + 42,
+                    reload: tick == start && !empty,
+                    ..Default::default()
+                },
+                &[],
+                true,
+                None,
+            );
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn gun_photo(&mut self, i: usize, actions: bool) {
         use crate::armory::Armory;
@@ -148,7 +187,7 @@ impl Raid {
             self.ammo[k.index()] = bag.supplies[i] as u16;
             self.unlocked[k.index()] = bag.guns[i].is_some();
             if let Some(id) = bag.guns[i] {
-                self.magazine.set_capacity(k, GUNS[id].mag);
+                self.magazine.set_gun(k, id);
                 self.equipped_firearm.get_or_insert(k);
             }
         }
@@ -221,15 +260,6 @@ impl Raid {
     pub(in crate::invasion) fn inspection(&self) -> f32 {
         self.sortie.as_ref().map_or(0., |r| r.kit.inspect)
     }
-    pub(in crate::invasion) fn reload_progress(&self) -> f32 {
-        if self.extracting() {
-            self.magazine
-                .reload_remaining()
-                .map_or(0., |remaining| (1. - remaining / 0.9).clamp(0., 1.))
-        } else {
-            0.
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -299,6 +329,29 @@ mod tests {
         g.deploy(0);
         assert!(g.raid.blade_active());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reload_reel_begins_at_frame_nine_and_fires_after_return() {
+        for (id, partial, empty_time) in [(23, 66, 78), (24, 57, 69), (12, 45, 57), (31, 78, 93)] {
+            for (empty, ticks) in [(false, partial), (true, empty_time)] {
+                let mut g = Game::default();
+                let stock = g.store;
+                g.reload_reel(id, empty, 9);
+                let k = g.raid.equipped_firearm.unwrap();
+                let early = g.raid.reload_motion().unwrap();
+                assert_eq!((early.id, early.empty, early.elapsed), (id, empty, 0.));
+                let total = g.raid.ammo[k.index()];
+                g.reload_reel(id, empty, 9 + ticks - 1);
+                assert!(g.raid.magazine.reloading());
+                g.reload_reel(id, empty, 9 + ticks);
+                assert!(!g.raid.magazine.reloading());
+                assert_eq!(g.raid.ammo[k.index()], total);
+                g.reload_reel(id, empty, 9 + ticks + 11);
+                assert_eq!(g.raid.ammo[k.index()], total - 1);
+                assert_eq!(g.store, stock);
+            }
+        }
+    }
     #[test]
     fn all_gun_grips_stay_aligned_through_inspection_and_reload() {
         let cam = Some((Vec3::ZERO, Vec3::NEG_Z, Vec3::X, Vec3::Y));
@@ -317,11 +370,27 @@ mod tests {
                 assert!(!vfx::build_fp_arms_meshes(r, None, cam).is_empty());
                 r.advance_inspect(0.05, false);
             }
-            r.magazine.spent(k);
-            let total = r.ammo[k.index()] - 1;
-            for frame in 0..=30 {
-                r.magazine.advance(Some(k), total, 0.03, frame == 0);
-                assert!(!vfx::build_fp_arms_meshes(r, None, cam).is_empty());
+            for empty in [false, true] {
+                if empty && !crate::armory::FIELD_GUNS.contains(&id) {
+                    continue;
+                }
+                let before = if empty { 0 } else { GUNS[id].mag - 1 };
+                let total = before + 7;
+                r.ammo[k.index()] = total;
+                r.magazine.preserve_loaded(k, before);
+                if empty {
+                    assert!(r.magazine.after_shot(k, total));
+                } else {
+                    r.magazine.advance(Some(k), total, 0., true);
+                }
+                for _ in 0..=105 {
+                    assert!(!vfx::build_fp_arms_meshes(r, None, cam).is_empty());
+                    if !r.magazine.reloading() {
+                        break;
+                    }
+                    r.magazine.advance(Some(k), total, 0.03, false);
+                }
+                assert!(!r.magazine.reloading(), "unfinished grip test for {id}");
             }
         }
     }
@@ -347,6 +416,20 @@ mod tests {
             assert_eq!(r.inspection(), 0.);
             r.fire_firearm(k);
             assert_eq!(r.firearm_projs.len(), g.pellets as usize);
+            let (speed, range) = match id {
+                0..=9 => (400., 102.),
+                10..=16 => (450., 102.),
+                17..=20 => (380., 59.4),
+                21..=29 => (650., 177.1),
+                30..=33 => (900., 371.25),
+                34 => (80., 6.8),
+                _ => unreachable!(),
+            };
+            for shot in &r.firearm_projs {
+                assert!((shot.vel.length() - speed).abs() < 0.001);
+                assert!((shot.vel.length() * shot.life - range).abs() < 0.001);
+            }
+            assert_eq!(r.firearm_cd, g.interval);
             assert_eq!(r.ammo[k.index()], total - 1);
             assert_eq!(r.cycling_bolt(), matches!(id, 30 | 31));
         }

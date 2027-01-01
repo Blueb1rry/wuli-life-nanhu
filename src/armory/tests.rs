@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn saved_selections_keep_their_ids_and_stock_in_both_modes() {
+    let mut stock = Armory::default();
+    stock.guns.fill(5);
+    for id in 0..GUNS.len() {
+        let k = slot(id);
+        stock.selected = DEFAULT_GUNS;
+        stock.selected[k] = id;
+        let (bank, mut read) = Armory::decode(&stock.encode(103)).unwrap();
+        assert_eq!((bank, read), (103, stock));
+        assert_eq!(read.defense_bag().guns[k], Some(id));
+        assert_eq!(read.issue().guns[k], Some(id));
+        assert_eq!(read.guns[id], stock.guns[id] - 1);
+        if !FIELD_GUNS.contains(&id) {
+            let before = read;
+            read.borrow_gun(id);
+            assert_eq!(read, before);
+        }
+    }
+}
+
+#[test]
 fn every_gun_is_bought_once_and_equipped_in_the_matching_slot() {
     for (id, gun) in GUNS.iter().enumerate() {
         let mut a = Armory::default();

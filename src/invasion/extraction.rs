@@ -54,6 +54,9 @@ const ENTRY: Vec2 = Vec2::new(0., -162.);
 const EXITS: [Vec2; 2] = [Vec2::new(-15., -73.), Vec2::new(24., -166.)];
 const EXIT_RADIUS: f32 = 4.;
 const HOLD: f32 = 4.;
+const PICKUP_RADIUS: f32 = 2.15;
+const GUARD_REACH: f32 = 4.;
+const CLEAR_REACH: f32 = 10.;
 const DURATION: f32 = 480.;
 const WEAPONS: [FirearmKind; 2] = [FirearmKind::Smg, FirearmKind::SniperRifle];
 const SUPPLIES: [Vec2; 5] = [
@@ -84,6 +87,8 @@ pub(super) struct Sortie {
     sniper: Sniper,
     kit: kit::FieldKit,
     blade: blade::Blade,
+    // Stable actor ID and remaining stagger + immunity. Never saved between waves.
+    blade_staggers: Vec<(u32, f32)>,
     // The live slot uses Raid::firearm_cd. Holstered slots, including the
     // blade, finish their own recovery while a different weapon is in hand.
     stowed_cd: [f32; WEAPONS.len() + 1],
@@ -110,6 +115,7 @@ impl Sortie {
             sniper: Default::default(),
             kit: Default::default(),
             blade: Default::default(),
+            blade_staggers: Vec::new(),
             stowed_cd: [0.; WEAPONS.len() + 1],
             impact: None,
             running: 0.,
@@ -194,6 +200,7 @@ impl Game {
         for (kind, count) in WEAPONS.into_iter().zip([120, 20]) {
             raid.unlocked[kind.index()] = true;
             raid.ammo[kind.index()] = count;
+            raid.magazine.set_gun(kind, raid.gun_id(kind).unwrap());
         }
         raid.equipped_firearm = Some(WEAPONS[0]);
         raid.equip_anim = 1.;
@@ -239,8 +246,26 @@ impl Game {
             self.knife_photo(if flag == "--claw" { 7 } else { 1 }, idx);
             return self.sortie_camera(scene);
         }
+        if std::env::args().any(|a| a == "--field-check") {
+            self.gun_photo([23, 24, 12, 31][idx % 4], false);
+            self.raid.advance_inspect(0., true);
+            self.first_person = idx < 8;
+            self.raid.ads = if (4..8).contains(&idx) { 1. } else { 0. };
+            return self.sortie_camera(scene);
+        }
+        if std::env::args().any(|a| a == "--reload-reel") {
+            self.reload_reel([23, 24, 12, 31][idx / 300], idx % 300 >= 150, idx % 150);
+            let pose = self.raid.equip_anim;
+            let cam = self.sortie_camera(scene);
+            self.raid.equip_anim = pose;
+            return cam;
+        }
         if std::env::args().any(|a| a == "--kit-reel") {
             self.kit_reel(idx);
+            return self.sortie_camera(scene);
+        }
+        if std::env::args().any(|a| a == "--dagger-reel") {
+            self.dagger_photo(idx);
             return self.sortie_camera(scene);
         }
         let actions = std::env::args().any(|a| a == "--actions");
@@ -363,7 +388,12 @@ impl Raid {
                 return;
             }
             if self.ammo[k.index()] == 0 {
-                self.sortie.as_mut().unwrap().notify("弹药耗尽 · 3 切刀");
+                let id = self.gun_id(k);
+                let run = self.sortie.as_mut().unwrap();
+                if !self.magazine.reloading() {
+                    run.sniper.empty_selection = id;
+                }
+                run.notify("弹药耗尽 · 3 切刀");
                 return;
             }
         }
@@ -375,17 +405,23 @@ impl Raid {
         run.stowed_cd[old] = self.firearm_cd;
         let draw = if next.is_none() { 0.21 } else { 0.17 };
         self.firearm_cd = std::mem::take(&mut run.stowed_cd[slot]).max(draw);
-        run.sniper.cancel_cycle();
         run.blade = Default::default();
         if next.is_none() {
             run.blade.draw(run.kit.blade);
         }
         self.equipped_firearm = next;
         self.equip_anim = 0.;
+        self.cancel_weapon_actions();
+        self.ads = 0.;
+    }
+    fn cancel_weapon_actions(&mut self) {
+        if let Some(run) = self.sortie.as_mut() {
+            run.sniper.cancel_cycle();
+            run.sniper.empty_selection = None;
+        }
         self.advance_inspect(0., true);
         self.clear_ads();
-        self.ads = 0.;
-        self.magazine.advance(None, 0, 0., false);
+        self.magazine.cancel();
     }
     fn sortie_slot(&self) -> usize {
         WEAPONS
@@ -405,20 +441,31 @@ impl Raid {
     }
     fn collect_sortie(&mut self) {
         let run = self.sortie.as_mut().unwrap();
+        let reach = match &run.defense {
+            // Sweeping the plaza expands the collection area. Standing still
+            // and skipping planning never cashes in distant unattended drops.
+            Some(d) if d.loot_time > 0. && self.speed > 0.15 => CLEAR_REACH,
+            Some(_) => GUARD_REACH,
+            None => PICKUP_RADIUS,
+        };
         let mut i = 0;
         while i < run.loot.len() {
             let p = run.loot[i].pos;
-            if self.player.distance_squared(p) > 2.15 * 2.15
+            let radius = if run.loot[i].kind == Kind::Supply {
+                PICKUP_RADIUS
+            } else {
+                reach
+            };
+            if self.player.distance_squared(p) > radius * radius
                 || (self.player_h - floor(p)).abs() > 2.
-                || run
-                    .indoor_grid(p)
-                    .or(self.mini_walls.as_ref())
-                    .is_some_and(|g| !g.can_hit(self.player, p))
+                || !run.close_path_clear(self.player, p, self.mini_walls.as_ref())
             {
                 i += 1;
                 continue;
             }
-            let item = run.loot.swap_remove(i);
+            // drop_pack evicts the oldest at capacity. Swapping the newest
+            // into the first collected slot would evict it on the next drop.
+            let item = run.loot.remove(i);
             match item.kind {
                 Kind::Supply => {
                     for (kind, add) in WEAPONS.into_iter().zip([60, 6]) {
@@ -431,7 +478,8 @@ impl Raid {
                         } else {
                             kind.max_ammo()
                         };
-                        *slot = (*slot + add).min(cap);
+                        self.magazine.preserve_loaded(kind, *slot);
+                        *slot = slot.saturating_add(add).min(cap);
                     }
                     self.life = (self.life + 35.).min(100.);
                     self.armor = (self.armor + 20.).min(MAX_ARMOR);
@@ -441,8 +489,10 @@ impl Raid {
                 Kind::Pack | Kind::Rare => {
                     run.packs += 1;
                     let rare = item.kind == Kind::Rare;
-                    run.value = run.value.saturating_add(if rare { 1500 } else { 500 });
+                    let amount = if rare { 1500 } else { 500 };
+                    run.value = run.value.saturating_add(amount);
                     if let Some(d) = &mut run.defense {
+                        d.cash = d.cash.saturating_add(amount);
                         let rounds = if rare { [90, 9] } else { [30, 3] };
                         d.resupply(&mut self.ammo, &self.unlocked, &mut self.magazine, rounds);
                         run.notify(match (rare, WEAPONS.map(|k| self.unlocked[k.index()])) {
@@ -527,7 +577,7 @@ impl Raid {
         if self.life <= 0. || run.remaining <= 0. {
             run.value = 0;
             self.outcome = Result::Lost;
-            self.clear_ads();
+            self.cancel_weapon_actions();
             return;
         }
         let inside = EXITS.iter().any(|p| {
@@ -539,7 +589,7 @@ impl Raid {
             if run.hold >= HOLD {
                 run.bank = run.bank.saturating_add(run.value);
                 self.outcome = Result::Won;
-                self.clear_ads();
+                self.cancel_weapon_actions();
             }
         } else if run.hold > 0. {
             run.hold = 0.;
@@ -560,6 +610,10 @@ impl Raid {
             *cd = (*cd - dt).max(0.);
         }
         run.notice_time = (run.notice_time - dt).max(0.);
+        run.blade_staggers.retain_mut(|(_, left)| {
+            *left -= dt;
+            *left > 0.
+        });
         if run.remaining <= 0. || self.life <= 0. {
             if defending {
                 self.finish_defense(false);
@@ -590,6 +644,7 @@ impl Raid {
         ] {
             *timer = (*timer - dt).max(0.);
         }
+        let requested_for = self.equipped_firearm;
         let reload = self.update_sniper(dt, input.reload);
         if input.cycle_weapon {
             self.select_sortie_weapon(self.next_sortie_slot(input.cycle_dir as i32), false);
@@ -601,9 +656,13 @@ impl Raid {
         }
         let kind = self.equipped_firearm;
         let total = kind.map_or(0, |k| self.ammo[k.index()]);
+        let reload = reload && kind == requested_for;
+        let was_reloading = self.magazine.reloading();
         let loaded = !self.cycling_bolt() && self.magazine.advance(kind, total, dt, reload);
-        if let Some(t) = self.magazine.reload_remaining() {
-            self.equip_anim = 1. - 0.13 * (std::f32::consts::PI * t / 0.9).sin().clamp(0., 1.);
+        if let Some(m) = self.reload_motion() {
+            self.equip_anim = 1. - 0.13 * (std::f32::consts::PI * m.progress()).sin().clamp(0., 1.);
+        } else if was_reloading {
+            self.equip_anim = 1.;
         }
         // Ballistics samples the posed muzzle. Cancel inspection before
         // that sample so the first round follows the grip shown on screen.
@@ -636,11 +695,11 @@ impl Raid {
         }
         let (origin, dir) = self.aim_ray();
         self.aim_range = self.resolve_aim_point(origin, dir).1;
-        if self.life > 0. {
+        if self.life > 0. && !(input.skip_loot && self.scavenging()) {
             self.collect_sortie();
         }
         if defending {
-            self.defense_progress();
+            self.defense_progress(dt, input.skip_loot);
         } else {
             self.check_exit(dt);
         }

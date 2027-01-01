@@ -49,6 +49,19 @@ impl Mission {
     }
 }
 
+fn pace_button(relaxed: bool) -> Rect {
+    Rect::new(if relaxed { 247. } else { 24. }, 235., 214., 46.)
+}
+
+const HISTORY_BUTTON: Rect = Rect::new(404., 178., 256., 44.);
+
+fn guard_actions() -> [Rect; 2] {
+    [
+        Rect::new(24., 362., 267., 54.),
+        Rect::new(303., 362., 159., 54.),
+    ]
+}
+
 fn drop_rect(i: usize) -> Rect {
     Rect::new(24. + i as f32 * 148., 460., 140., 56.)
 }
@@ -196,7 +209,10 @@ pub(crate) struct Menu {
     major_group: usize,
     major_slot: usize,
     mission: Mission,
+    relaxed: bool,
+    guard_history: bool,
     drop_index: usize,
+    replace_until: f64,
     depot: Option<paint::Depot>,
     fitting: Option<Box<paint::Fitting>>,
     cursor: Vec2,
@@ -238,7 +254,10 @@ impl Menu {
             major_group: 0,
             major_slot: 0,
             mission: Mission::Defend,
+            relaxed: false,
+            guard_history: false,
             drop_index: 0,
+            replace_until: 0.,
             depot: None,
             fitting: None,
             cursor: mouse_position().into(),
@@ -268,6 +287,8 @@ impl Menu {
         self.depot = None;
         self.fitting = None;
         self.page = page;
+        self.guard_history = false;
+        self.replace_until = 0.;
         self.selected = row;
         self.slider = None;
         self.glow = 0.;
@@ -277,7 +298,7 @@ impl Menu {
         self.change(Pause, 0);
     }
     pub(crate) fn open_armory(&mut self) {
-        self.depot = Some(paint::Depot::default());
+        self.depot = Some(paint::Depot::new(self.mission == Mission::Defend));
     }
     pub(crate) fn open_extraction(&mut self) {
         self.from = Modes(None);
@@ -346,7 +367,7 @@ impl Menu {
             }
             Launch::Library(mission, drop) => {
                 match mission {
-                    Mission::Defend => g.deploy_defense(drop),
+                    Mission::Defend => g.start_guard(drop, self.relaxed),
                     Mission::Extract => g.deploy(drop),
                 }
                 Action::PlayInvasion
@@ -521,6 +542,31 @@ impl Menu {
                 return Action::Stay;
             }
         }
+        if self.page == Extraction && self.mission == Mission::Defend {
+            for (key, relaxed) in [(KeyCode::Key1, false), (KeyCode::Key2, true)] {
+                if is_key_pressed(key) || click && pace_button(relaxed).contains(pos) {
+                    self.relaxed = relaxed;
+                    self.replace_until = 0.;
+                    return Action::Stay;
+                }
+            }
+            let [resume, scores] = guard_actions();
+            if is_key_pressed(KeyCode::L) || click && scores.contains(pos) {
+                g.lb.select_board(leaderboard::BoardKey::library(self.relaxed));
+                self.open(Leaderboard);
+                return Action::Stay;
+            }
+            if g.guard.wave.is_some()
+                && (is_key_pressed(KeyCode::C) || click && resume.contains(pos))
+            {
+                if g.continue_guard() {
+                    self.relaxed = g.guard.relaxed;
+                    *hide = false;
+                    return Action::PlayInvasion;
+                }
+                return Action::Stay;
+            }
+        }
         let hit = (0..self.page.count()).find(|&i| self.menu_row(i).contains(pos));
         let old = self.selected;
         if self.slider.is_none() && (click || mouse.distance_squared(self.cursor) > 1.) {
@@ -559,6 +605,7 @@ impl Menu {
             is_key_pressed(KeyCode::E),
             click.then_some(pos),
         ) {
+            self.replace_until = 0.;
             self.mission = mission;
             self.selected = 0;
             self.glow = 0.;
@@ -568,6 +615,7 @@ impl Menu {
             .page
             .drop_choice(self.drop_index, left, right, click.then_some(pos))
         {
+            self.replace_until = 0.;
             self.drop_index = i;
             self.selected = 0;
             self.glow = 0.;
@@ -658,6 +706,15 @@ impl Menu {
             }
         }
         if self.page == Leaderboard {
+            if g.lb.board.is_library()
+                && (is_key_pressed(KeyCode::L) || click && HISTORY_BUTTON.contains(pos))
+            {
+                self.guard_history = !self.guard_history;
+                if !self.guard_history {
+                    g.lb.refresh();
+                }
+                return Action::Stay;
+            }
             if is_key_pressed(Left) || (tab && reverse) {
                 self.selected = (self.selected + self.page.count() - 1) % self.page.count();
             } else if is_key_pressed(Right) || tab {
@@ -682,6 +739,7 @@ impl Menu {
             if !confirm {
                 return Action::Stay;
             }
+            self.guard_history = false;
             match self.selected {
                 0 => g.lb.toggle_board(),
                 1 => g.lb.refresh(),
@@ -746,6 +804,17 @@ impl Menu {
                 self.open_extraction();
             }
             (Extraction, 0) => {
+                if g.guard.wallet_pending() {
+                    return Action::Stay;
+                }
+                if self.mission == Mission::Defend
+                    && g.guard.wave.is_some()
+                    && self.replace_until <= get_time()
+                {
+                    self.replace_until = get_time() + 4.;
+                    return Action::Stay;
+                }
+                self.replace_until = 0.;
                 return self.dress_before_start(g, Launch::Library(self.mission, self.drop_index));
             }
             (Extraction, 1) => self.open_armory(),
@@ -940,6 +1009,21 @@ mod tests {
                         Some(i)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pace_buttons_are_separate_from_deploy_resume_and_drop_selection() {
+        assert!(!pace_button(true).overlaps(&pace_button(false)));
+        for relaxed in [false, true] {
+            let area = pace_button(relaxed);
+            for rect in guard_actions()
+                .into_iter()
+                .chain(Mission::ALL.map(Mission::tab))
+                .chain((0..3).flat_map(|i| [drop_rect(i), Extraction.row(i)]))
+            {
+                assert!(!area.overlaps(&rect));
             }
         }
     }

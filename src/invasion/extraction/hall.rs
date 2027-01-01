@@ -10,13 +10,21 @@ pub(in crate::invasion) const ACTOR_CAP: usize = SORTIE_CAP + CAST.len();
 const HALF_WIDTH: f32 = library::WING_EDGE;
 const CEILING: f32 = DECK + 20.;
 
+const APRON_HALF: f32 = 52.5;
+// The outdoor navigation wall has padding beyond the first tread. Use the
+// real contacts even when both player and pack are just below the steps.
+const PICKUP_START: f32 = -library::STAIR_END - PICKUP_RADIUS;
+const PICKUP_END: f32 = -DOOR + PICKUP_RADIUS;
+
 pub(super) fn inside(p: Vec2) -> bool {
     library::inside(p - ORIGIN)
 }
 
 pub(in crate::invasion) fn floor(p: Vec2) -> f32 {
     let local = p - ORIGIN;
-    if inside(p) || (local.x.abs() <= 52.5 && (-library::APRON..=-DOOR + 0.1).contains(&local.y)) {
+    if inside(p)
+        || (local.x.abs() <= APRON_HALF && (-library::APRON..=-DOOR + 0.1).contains(&local.y))
+    {
         DECK
     } else {
         approach::stair_height(p).unwrap_or_else(|| ground(p))
@@ -26,10 +34,36 @@ pub(in crate::invasion) fn floor(p: Vec2) -> f32 {
 pub(super) struct Hall {
     pub(super) grid: Grid,
     fixtures: Vec<(Vec3, Vec3)>,
+    north_contacts: Vec<traversal::Solid>,
     visited: bool,
 }
 
 impl Sortie {
+    pub(super) fn close_path_clear(&self, from: Vec2, to: Vec2, outdoor: Option<&Grid>) -> bool {
+        // Patrol grids seal the entire podium outdoors and the doorway indoors.
+        // On the way in, check the actual railings, columns and open door panes.
+        let north = |p: Vec2| {
+            let q = p - ORIGIN;
+            q.x.abs() <= APRON_HALF && (PICKUP_START..=PICKUP_END).contains(&q.y)
+        };
+        if let Some(hall) = &self.hall
+            && (north(from) || north(to))
+        {
+            let feet = floor(from).max(floor(to));
+            return !hall
+                .north_contacts
+                .iter()
+                .any(|s| s.between(from, to, feet));
+        }
+        self.indoor_grid(to).or(outdoor).is_none_or(|g| {
+            if from.distance_squared(to) > PICKUP_RADIUS * PICKUP_RADIUS {
+                g.line(from, to, 0.04)
+            } else {
+                g.can_hit(from, to)
+            }
+        })
+    }
+
     pub(in crate::invasion) fn indoor_grid(&self, p: Vec2) -> Option<&Grid> {
         self.hall.as_ref().filter(|_| inside(p)).map(|h| &h.grid)
     }
@@ -98,10 +132,28 @@ impl Raid {
         let Some(run) = &mut self.sortie else { return };
         let mut barriers = Scene::default();
         let mut fixtures = Vec::new();
+        let mut north_contacts = Vec::new();
+        // Both sortie modes lock the sliding doors fully open.
+        library::Library {
+            open: true,
+            slide: 1.,
+            ..Default::default()
+        }
+        .contacts(&mut north_contacts);
         // Use the same solid slices as pedestrian collision. Keep their
         // vertical extent for aim and impacts; only low obstacles affect hops.
         for &s in scene.solids.as_deref().unwrap_or_default() {
-            let d = (s.p - ORIGIN).abs() - s.radius;
+            let q = s.p - ORIGIN;
+            let d = q.abs() - s.radius;
+            // Include a pickup radius beyond the approach at either end.
+            if d.x <= APRON_HALF + PICKUP_RADIUS
+                && q.y + s.radius.y >= PICKUP_START - PICKUP_RADIUS
+                && q.y - s.radius.y <= PICKUP_END + PICKUP_RADIUS
+                && s.top > 0.
+                && s.base < DECK + 2.
+            {
+                north_contacts.push(s);
+            }
             if d.x > HALF_WIDTH + 1.
                 || d.y > library::APRON
                 || s.top < DECK - 0.01
@@ -127,6 +179,7 @@ impl Raid {
         run.hall = Some(Hall {
             grid: Grid::from_walls(&barriers.walls),
             fixtures,
+            north_contacts,
             visited: false,
         });
     }

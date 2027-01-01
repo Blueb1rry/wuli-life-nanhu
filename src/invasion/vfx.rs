@@ -227,7 +227,8 @@ void main() {
 "#
 );
 
-const LIT_TEX_FRAG: &str = r#"#version 100
+const LIT_TEX_FRAG: &str = concat!(
+    r#"#version 100
 precision highp float;
 #include "light/look.glsl"
 varying vec2 v_uv;
@@ -241,12 +242,17 @@ uniform float SpecPower;
 uniform float Thermal;
 uniform float ThermalRole;
 uniform float Time;
-
+"#,
+    include_str!("vfx/arsenal/finish.glsl"),
+    include_str!("vfx/arsenal/field.glsl"),
+    r#"
 void main() {
     vec3 n = normalize(v_n);
     vec3 l = normalize(LightDir);
     vec3 v = normalize(CamPos - v_pos);
-    vec4 tex = texture2D(Texture, v_uv);
+    bool fieldModel = v_uv.x > 2.5;
+    vec2 uv = fieldModel ? v_uv - vec2(3.,0.) : v_uv;
+    vec4 tex = texture2D(Texture, uv);
     // A negative U marks unpainted hardware in the weapon batch.
     if (v_uv.x < -1.0) tex = vec4(1.0);
     vec3 base = tex.rgb * v_col.rgb;
@@ -262,7 +268,12 @@ void main() {
         smoothstep(-0.18,0.45,reflection.y));
     vec3 lit = base * (ambient * 0.72 + vec3(1.0, 0.94, 0.83) * ndl * 0.62)
         + vec3(1.0, 0.94, 0.81) * spec + environment * (rim + 0.034 * metal);
-    if (v_uv.x < -1.0) {
+    if (fieldModel) {
+        base = tex.rgb;
+        lit = fieldLight(base,uv,n,v,l,v_col);
+    } else if (v_uv.x < -2.5) {
+        lit = weaponFinish(base,n,v,l,v_uv);
+    } else if (v_uv.x < -1.0) {
         // A broad sky reflection and narrow highlight slide across bevels
         // as the wrist turns. Use reflected direction, not a screen offset.
         float band = dot(reflection, vec3(0.35,0.85,-0.39));
@@ -289,9 +300,10 @@ void main() {
         }
         lit = mix(lit, th, clamp(Thermal, 0.0, 1.0));
     }
-    gl_FragColor = vec4(lit, tex.a * v_col.a);
+    gl_FragColor = vec4(lit, fieldModel ? 1. : tex.a * v_col.a);
 }
-"#;
+"#
+);
 
 struct RingSample {
     pos: Vec3,
@@ -1078,9 +1090,15 @@ pub(crate) fn case_mesh(id: usize, knife: bool) -> Vec<Mesh> {
             optic: None,
             pump_slide: 0.,
         };
-        arsenal::paint(&mut batch, &pose, id, 0.);
+        arsenal::field::draw(&mut batch, &pose, id, None, &sniper::BoltPose::default());
     }
     batch.finish_collected()
+}
+
+pub(crate) fn studio_gun(id: usize) -> Vec<Mesh> {
+    let mut meshes = case_mesh(id, false);
+    arsenal::field::studio(id, &mut meshes);
+    meshes
 }
 
 pub(crate) fn painted_blade(id: u8, skin: u8) -> Vec<Mesh> {
@@ -1152,8 +1170,20 @@ pub(super) fn compute_weapon_pose(
     };
     let (_, _, muzzle_loc) = kind.fp_pose();
     let gun = raid.gun_id(kind);
-    let muzzle_loc = gun.map_or(muzzle_loc, arsenal::muzzle);
-    let (gr_loc, gl_base) = kind.grip_locals();
+    let muzzle_loc = gun.map_or(muzzle_loc, arsenal::field::tip);
+    let (gr_loc, gl_base) = match gun {
+        Some(23) => (vec3(0., -0.054, 0.201), vec3(0., 0.012, -0.271)),
+        Some(24) => (vec3(0., -0.067, 0.087), vec3(0., -0.06, -0.4)),
+        Some(12) => (vec3(0., -0.06, 0.14), vec3(0., -0.045, -0.115)),
+        Some(31) => (vec3(0., -0.065, 0.199), vec3(0., 0.002, -0.369)),
+        _ => kind.grip_locals(),
+    };
+    let optic = match gun {
+        Some(12) => Some(vec3(0., 0.191, 0.115)),
+        Some(24) => Some(vec3(0., 0.176, -0.11)),
+        Some(23) => Some(vec3(0., 0.13, -0.23)),
+        _ => kind.optic_local(),
+    };
     let gl_loc = vec3(gl_base.x, gl_base.y, gl_base.z + pump_slide);
 
     let (origin, rot, scale) = if first_person {
@@ -1162,6 +1192,11 @@ pub(super) fn compute_weapon_pose(
         let ads_k = ease(raid.ads);
         let (hip_off, ads_off, _) = kind.fp_pose();
         let mut off = hip_off.lerp(ads_off, ads_k);
+        if matches!(gun, Some(23 | 24 | 12))
+            && let Some(p) = optic
+        {
+            off.y -= (ads_off.y + p.y * 0.82) * ads_k;
+        }
         let walk_w = (raid.speed / 6.5).clamp(0.0, 1.0);
         let bob_s = 1.0 - 0.94 * ads_k;
         let sway_s = 1.0 - 0.92 * ads_k;
@@ -1177,13 +1212,12 @@ pub(super) fn compute_weapon_pose(
         // use the same transform as the magazine throughout the motion.
         let t = raid.inspection();
         let inspect = ease((t / 0.38).min(1.)) * ease(((2.1 - t) / 0.38).clamp(0., 1.));
-        let load = (raid.reload_progress() * PI).sin();
+        let (reload_offset, yaw, roll) = arsenal::shoulder(raid.reload_motion());
         let tilt = (t * 3.8).sin();
         if gun == Some(3) {
             off.x += 0.15 * ads_k;
         }
-        off +=
-            inspect * vec3(-0.065, 0.123 + tilt * 0.018, 0.166) + load * vec3(-0.075, 0.137, 0.059);
+        off += inspect * vec3(-0.065, 0.123 + tilt * 0.018, 0.166) + reload_offset;
         off.y -= draw_u * 0.24;
         off.z -= raid.recoil_z * (1.0 - 0.45 * ads_k);
         let run = raid.run_pose();
@@ -1199,8 +1233,8 @@ pub(super) fn compute_weapon_pose(
             * Quat::from_rotation_y(run * (0.54 + 0.075 * swing))
             * Quat::from_rotation_z(run * (-0.36 + 0.07 * raid.stride.cos()))
             * Quat::from_rotation_x(run * 0.14)
-            * Quat::from_rotation_y(inspect * (0.93 + 0.16 * tilt) + load * 0.36)
-            * Quat::from_rotation_z(inspect * (-0.17 + 0.33 * tilt) + load * 0.73)
+            * Quat::from_rotation_y(inspect * (0.93 + 0.16 * tilt) + yaw)
+            * Quat::from_rotation_z(inspect * (-0.17 + 0.33 * tilt) + roll)
             * Quat::from_rotation_z(0.34 * bolt.shoulder)
             * Quat::from_rotation_y(0.095 * bolt.shoulder)
             * Quat::from_rotation_x(raid.recoil_pitch * (1.0 - 0.55 * ads_k) - draw_u * 0.42)
@@ -1238,7 +1272,7 @@ pub(super) fn compute_weapon_pose(
         muzzle: origin + rot * (muzzle_loc * scale),
         grip_r: origin + rot * (gr_loc * scale),
         grip_l: origin + rot * (gl_loc * scale),
-        optic: kind.optic_local().map(|p| origin + rot * (p * scale)),
+        optic: optic.map(|p| origin + rot * (p * scale)),
         pump_slide,
     }
 }
@@ -1785,7 +1819,13 @@ fn fill_fp_viewmodel_meshes(
         0.
     };
     if let Some(id) = raid.gun_id(kind) {
-        arsenal::paint(batch, &pose, id, raid.reload_progress());
+        arsenal::field::draw(
+            batch,
+            &pose,
+            id,
+            raid.reload_motion(),
+            &sniper::BoltPose::new(raid, kind),
+        );
     } else {
         push_textured_firearm(
             batch,
@@ -1874,12 +1914,18 @@ fn fill_fp_arms_meshes(
                     })
             - cam_up * (0.34 - 0.04 * ads_k)
             - cam_fwd * 0.14;
+        let support = if !knife && !is_right {
+            raid.gun_id(kind)
+                .map(|id| arsenal::support(&pose, id, raid.reload_motion()))
+        } else {
+            None
+        };
         let palm = if knife {
             if is_right { pose.grip_r } else { pose.grip_l }
         } else if is_right {
             sniper::BoltPose::new(raid, kind).palm(&pose)
-        } else if let Some(id) = raid.gun_id(kind) {
-            arsenal::hand(&pose, id, raid.reload_progress())
+        } else if let Some(contact) = support {
+            contact.palm
         } else {
             pose.grip_l - w_up * 0.026 - w_right * 0.022
         };
@@ -1894,6 +1940,11 @@ fn fill_fp_arms_meshes(
             grip_cam,
             blade.as_ref(),
         );
+        if let Some(contact) = support {
+            contact.pose(&mut hand, &pose);
+        } else if !knife && is_right && kind == FirearmKind::SniperRifle {
+            sniper::BoltPose::new(raid, kind).grasp(&mut hand, &pose, palm);
+        }
         let (sh, elbow) = if is_right && knife {
             let basis = Quat::from_mat3(&Mat3::from_cols(view.2, view.3, -view.1));
             blades::weapon_arm(view.0, basis, hand.wrist)
@@ -2104,7 +2155,13 @@ fn fill_firearms_meshes(
             0.
         };
         if let Some(id) = raid.gun_id(kind) {
-            arsenal::paint(batch, &pose, id, raid.reload_progress());
+            arsenal::field::draw(
+                batch,
+                &pose,
+                id,
+                raid.reload_motion(),
+                &sniper::BoltPose::new(raid, kind),
+            );
         } else {
             push_textured_firearm(
                 batch,
@@ -2387,6 +2444,7 @@ impl VfxAssets {
                     UniformDesc::new("LightDir", UniformType::Float3),
                     UniformDesc::new("CamPos", UniformType::Float3),
                     UniformDesc::new("SpecPower", UniformType::Float1),
+                    UniformDesc::new("WeaponLight", UniformType::Float3),
                     UniformDesc::new("Thermal", UniformType::Float1),
                     UniformDesc::new("ThermalRole", UniformType::Float1),
                     UniformDesc::new("Time", UniformType::Float1),
@@ -2434,11 +2492,14 @@ impl VfxAssets {
         lite: bool,
         first_person: bool,
         sunlight: Vec3,
+        weather: f32,
     ) {
         let t = raid.time;
+        let weapon_light = arsenal::lighting(raid, weather);
         let leader = raid.leader_rig();
-        let draw_sculpt = leader.is_some() || !raid.extracting();
-        let rig = leader.map_or_else(|| raid.frog_rig(), |(_, rig)| rig);
+        let sculpt = leader.map(|(_, rig)| rig).or_else(|| raid.lookout());
+        let draw_sculpt = sculpt.is_some() || !raid.extracting();
+        let rig = sculpt.unwrap_or_else(|| raid.frog_rig());
         let cam_pos = cam.position;
         let cam_fwd = (cam.target - cam.position).normalize_or_zero();
         let cam_right = cam_fwd.cross(cam.up).try_normalize().unwrap_or(Vec3::X);
@@ -2571,6 +2632,7 @@ impl VfxAssets {
         self.lit_tex_mat.set_uniform("LightDir", sunlight);
         self.lit_tex_mat.set_uniform("CamPos", cam_pos);
         self.lit_tex_mat.set_uniform("SpecPower", 34.0f32);
+        self.lit_tex_mat.set_uniform("WeaponLight", weapon_light);
         self.lit_tex_mat.set_uniform("Thermal", thermal);
         self.lit_tex_mat.set_uniform("ThermalRole", 1.0f32);
         self.lit_tex_mat.set_uniform("Time", t);
@@ -4257,6 +4319,7 @@ impl VfxAssets {
             self.lit_tex_mat.set_uniform("LightDir", sunlight);
             self.lit_tex_mat.set_uniform("CamPos", cam_pos);
             self.lit_tex_mat.set_uniform("SpecPower", 38.0f32);
+            self.lit_tex_mat.set_uniform("WeaponLight", weapon_light);
             self.lit_tex_mat.set_uniform("Thermal", thermal);
             self.lit_tex_mat.set_uniform("ThermalRole", 4.0f32);
             self.lit_tex_mat.set_uniform("Time", t);

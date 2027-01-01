@@ -26,10 +26,20 @@ fn light(mesh: &mut Mesh, rot: Quat) {
         let key = n.dot(vec3(-0.40, 0.67, 0.62));
         let rim = (1. - n.z.abs()).clamp(0., 1.).powi(3);
         let lum = 0.78 + 0.39 * key.max(0.) + 0.13 * key.min(0.);
+        // Match the hardware tags used by the first-person shader. The
+        // studio lights are baked only when the thumbnail atlas changes.
+        let specular = match (-v.uv.x).round() as i32 {
+            4 | 5 => 52. * n.dot(vec3(-0.21, 0.36, 0.91)).max(0.).powi(20) + 17. * rim,
+            8 => 32. * (0.35 + n.y).max(0.) + 23. * rim,
+            _ => 0.,
+        };
         for (k, col) in v.color[..3].iter_mut().enumerate() {
-            *col = (*col as f32 * lum + rim * [7., 12., 16.][k]) as u8;
+            *col = (*col as f32 * lum + rim * [7., 12., 16.][k] + specular * [0.76, 0.91, 1.][k])
+                as u8;
         }
-        v.uv = Vec2::ZERO;
+        if mesh.texture.is_none() {
+            v.uv = Vec2::ZERO;
+        }
     }
 }
 fn centered(mut meshes: Vec<Mesh>, rot: Quat, box2: Rect) {
@@ -124,12 +134,10 @@ impl Studio {
                 Photo::Inventory(section, page, skin) => {
                     for i in 0..SIZE {
                         let id = page * SIZE + i;
-                        let mesh = if section == 7 && id < KNIVES.len() {
-                            vfx::painted_blade(id as u8, skin)
-                        } else if let Some(&gun) = STOCK[section].get(id) {
-                            vfx::case_mesh(gun, false)
-                        } else {
-                            break;
+                        let mesh = match section {
+                            BLADES if id < KNIVES.len() => vfx::painted_blade(id as u8, skin),
+                            FIREARMS if id < GUNS.len() => vfx::studio_gun(gun_at(id)),
+                            _ => break,
                         };
                         let rot = Quat::from_rotation_z(0.12)
                             * Quat::from_rotation_x(0.16)
@@ -166,7 +174,7 @@ impl Studio {
                     let meshes = if knife {
                         vfx::painted_blade(id, skin)
                     } else {
-                        vfx::case_mesh(id as usize, false)
+                        vfx::studio_gun(id as usize)
                     };
                     centered(meshes, rot, Rect::new(-450., -139., 900., 278.));
                 }

@@ -7,10 +7,17 @@ mod preview;
 mod art;
 mod assault;
 mod board;
+mod checkpoint;
+mod command;
+mod contacts;
 mod plan;
+mod routing;
+mod stagger;
+mod weight;
 mod works;
 use works::Tower;
 const BREAK: f32 = 1.;
+pub(super) const LOOT_WINDOW: f32 = 20.;
 const TRAVEL: f32 = 0.42;
 const HEAL_INTERVAL: f32 = 2.5;
 const HEAL_RADIUS: f32 = 14.;
@@ -38,6 +45,7 @@ struct Runner {
     ranged: bool,
     blocked: bool,
     resolve: f32,
+    guard: weight::Guard,
     id: u32,
     troop: Troop,
     step: usize,
@@ -50,13 +58,17 @@ struct Runner {
 
 pub(super) struct Defense {
     pub(super) wave: u32,
+    pub(super) counter: bool,
     cleared: u32,
     flawless: u32,
     breached: bool,
     kills_at_clear: usize,
+    pub(super) relaxed: bool,
     pub(super) hp: f32,
     pub(super) break_time: f32,
-    pub(super) points: u32,
+    pub(super) loot_time: f32,
+    pub(super) cash: u32,
+    grants: u32,
     pub(super) plan: plan::Plan,
     pub(super) towers: Vec<Tower>,
     // Carry rounds beyond the shared u16 firearm counter only in this run.
@@ -68,6 +80,8 @@ pub(super) struct Defense {
     pub(super) visited: bool,
     clock: f32,
     runners: Vec<Runner>,
+    routes: routing::Reports,
+    command: command::Command,
 
     pulse: f32,
 }
@@ -83,7 +97,7 @@ pub(super) fn site(kind: usize, lane: usize) -> Vec2 {
 
 impl Defense {
     pub(super) fn score(&self, kills: usize) -> leaderboard::DefenseScore {
-        let partial = if self.cleared == 0 || self.wave == self.cleared {
+        let partial = if self.counter || self.cleared == 0 || self.wave == self.cleared {
             0
         } else {
             kills
@@ -95,6 +109,9 @@ impl Defense {
             wave_kills: partial,
             flawless: self.flawless,
         }
+    }
+    fn wave_reward(&self) -> u32 {
+        500 * self.wave.min(20)
     }
     pub(crate) fn troop(&self, id: u32) -> Troop {
         self.runners
@@ -111,13 +128,17 @@ impl Defense {
     fn new() -> Self {
         Self {
             wave: 1,
+            counter: false,
             cleared: 0,
             flawless: 0,
             breached: false,
             kills_at_clear: 0,
+            relaxed: false,
             hp: 100.,
             break_time: 0.,
-            points: 0,
+            loot_time: 0.,
+            cash: 0,
+            grants: 0,
             plan: Default::default(),
             towers: Vec::new(),
             extra: [0; WEAPONS.len()],
@@ -128,6 +149,8 @@ impl Defense {
             visited: false,
             clock: 0.,
             runners: Vec::with_capacity(12),
+            routes: Default::default(),
+            command: Default::default(),
 
             pulse: 0.,
         }
@@ -137,11 +160,17 @@ impl Defense {
             barricade_art::draw(s, b.p, b.radius, b.top);
         }
         fixtures::objective(s, approach::GOAL, self.hp / 100., t);
-        for b in &self.towers {
+        for (i, b) in self.towers.iter().enumerate() {
+            // Only the preview follows the pointer. Invalid drops leave both
+            // the live collider and the last saved layout at the old position.
+            let pos = match (self.plan.selected, self.plan.ghost) {
+                (Some(selected), Some((target, true))) if selected == i => target,
+                _ => b.p,
+            };
             art::draw(
                 s,
                 b.kind,
-                b.p,
+                pos,
                 b.level,
                 b.yaw,
                 b.flash / TRAVEL,
@@ -150,6 +179,7 @@ impl Defense {
             );
         }
         self.warning(s, actors, player, t);
+        self.draw_command(s, t, actors, player);
     }
     pub(super) fn speaker(&self) -> u8 {
         self.towers
@@ -168,10 +198,10 @@ impl Defense {
             return "广播正在冷却";
         }
         let mut active = false;
+        let mut moved = false;
         for runner in &mut self.runners {
             if actors.iter().any(|f| f.id == runner.id && f.pos.y > -160.) {
-                runner.recoil = 0.58 + 0.15 * level as f32;
-                runner.delay = 1.35;
+                moved |= runner.tower_control(0.58 + 0.15 * level as f32, 1.35);
                 active = true;
             }
         }
@@ -185,7 +215,11 @@ impl Defense {
             }
         }
         self.cooldown = 21. - 3. * level as f32;
-        "请保持安静 · 奶蛙已震退"
+        if moved {
+            "请保持安静 · 奶蛙已震退"
+        } else {
+            "来敌抵抗震退"
+        }
     }
     pub(super) fn resupply(
         &mut self,
@@ -208,8 +242,10 @@ impl Defense {
     fn launch(&mut self) {
         self.break_time = 0.;
         self.plan.returning = false;
-        for tower in &mut self.towers {
-            tower.reset();
+        // The layout cannot change during a wave.
+        for i in 0..self.towers.len() {
+            self.towers[i].linked = self.bonuses[3] > 0 && self.linked(i);
+            self.towers[i].reset();
         }
         self.begin();
     }
@@ -217,27 +253,42 @@ impl Defense {
 
 impl Sortie {
     pub(in crate::invasion) fn holding_attack(&self, id: u32) -> bool {
-        self.defense.as_ref().is_some_and(|d| {
-            d.runners
+        if let Some(d) = &self.defense {
+            d.runners.iter().any(|r| {
+                r.id == id && (r.ranged || r.windup > 0. || r.recover > 0. || r.delay > 0.)
+            })
+        } else {
+            self.blade_staggers
                 .iter()
-                .any(|r| r.id == id && (r.ranged || r.windup > 0. || r.recover > 0.))
-        })
+                .any(|&(actor, left)| actor == id && left > stagger::IMMUNITY)
+        }
     }
 }
 impl Game {
     pub(crate) fn deploy_defense(&mut self, index: usize) {
         self.start_extraction_at(index);
-        self.lb.begin_run(leaderboard::BoardKey::LibraryDefense);
         let r = &mut self.raid;
         r.apply_kit(self.store.defense_bag());
         let s = r.sortie.as_mut().unwrap();
         s.loot.clear();
-        s.defense = Some(Defense::new());
+        let mut d = Defense::new();
+        d.cash = s.bank;
+        d.relaxed = self.guard.relaxed;
+        s.defense = Some(d);
         s.notify("第一波 · 攻入图书馆，清除奶蛙");
     }
 }
 
 impl Raid {
+    pub(super) fn close_to_mother(&self, pos: Vec2) -> bool {
+        self.sortie
+            .as_ref()
+            .and_then(|s| s.defense.as_ref())
+            .is_some_and(|d| {
+                d.counter && self.player.distance_squared(pos) <= command::SHIELD_RADIUS.powi(2)
+            })
+    }
+
     // The campus already ships two separately licensed meshes. One articulated
     // leader can reuse the resident large rig without instancing a second swarm.
     pub(in crate::invasion) fn leader(&self) -> Option<u32> {
@@ -252,14 +303,8 @@ impl Raid {
     pub(in crate::invasion) fn leader_rig(&self) -> Option<(u32, frog::FrogRig)> {
         let id = self.leader()?;
         let f = self.mini_frogs.iter().find(|f| f.id == id)?;
-        let r = self
-            .sortie
-            .as_ref()?
-            .defense
-            .as_ref()?
-            .runners
-            .iter()
-            .find(|r| r.id == id)?;
+        let d = self.sortie.as_ref()?.defense.as_ref()?;
+        let r = d.runners.iter().find(|r| r.id == id)?;
         let mut rig = self.frog_rig();
         let attack = r.windup > 0.;
         let stride = if attack || r.ranged || r.recover > 0. || r.delay > 0. {
@@ -274,19 +319,28 @@ impl Raid {
             0.
         };
         let strike = (r.recover / 0.46).clamp(0., 1.);
-        let scale = if r.ranged { 1.76 } else { 2.12 } / 26.;
+        let scale = if d.counter {
+            6.4
+        } else if r.ranged {
+            1.76
+        } else {
+            2.12
+        } / 26.;
         rig.pos = f.pos;
         rig.yaw = f.yaw;
         rig.total_scale = scale;
         rig.bob = 0.29 * phase.sin().abs() * stride - 0.85 * lift;
         let pivot = rig.scale_pivot();
-        rig.origin = pivot + Vec3::Y * ((f.floor() - pivot.y) / scale + rig.bob);
+        rig.origin = pivot
+            + Vec3::Y
+                * ((f.floor() + assault::vault_height(&d.towers, f.pos) - pivot.y) / scale
+                    + rig.bob);
         rig.walk_phase = phase;
         rig.walk_weight = stride;
         rig.squat = lift;
         rig.body_pitch = 0.05 * stride - 0.19 * lift + 0.26 * strike;
         rig.wobble = 0.056 * phase.sin() * stride;
-        rig.enraged = false;
+        rig.enraged = d.counter && f.hp < f.max_hp * 0.67;
         rig.staggered = r.delay > 0.;
         rig.laughing = attack && !r.ranged;
         rig.blink = self.time % 4.3 < 0.10;
@@ -342,8 +396,30 @@ impl Raid {
         }
     }
 
+    // A break commits the live balance. The checkpoint never owns a copy
+    // of the wallet, so shopping between sessions is safe.
+    pub(crate) fn defense_wallet(&self) -> Option<u32> {
+        Some(self.sortie.as_ref()?.defense.as_ref()?.cash)
+    }
     pub(crate) fn defending(&self) -> bool {
         self.sortie.as_ref().is_some_and(|s| s.defense.is_some())
+    }
+    pub(crate) fn scavenging(&self) -> bool {
+        !self.finished()
+            && self
+                .sortie
+                .as_ref()
+                .and_then(|s| s.defense.as_ref())
+                .is_some_and(|d| d.loot_time > 0.)
+    }
+    pub(crate) fn defense_score(&self) -> leaderboard::DefenseScore {
+        self.sortie
+            .as_ref()
+            .and_then(|s| s.defense.as_ref())
+            .map_or_else(Default::default, |d| d.score(self.mini_frogs_defeated))
+    }
+    pub(crate) fn cleared_waves(&self) -> u32 {
+        self.defense_score().cleared
     }
     pub(super) fn occupy_library(&mut self) {
         for (x, z) in [
@@ -380,7 +456,7 @@ impl Raid {
         }
     }
     pub(super) fn advance_defense(&mut self, dt: f32, cast: Option<usize>, cap: usize) {
-        if self.planning() {
+        if self.planning() || self.scavenging() {
             return;
         }
         let first = self.sortie.as_ref().unwrap().defense.as_ref().unwrap().wave == 1;
@@ -405,6 +481,10 @@ impl Raid {
                 self.player_h,
                 self.player_eye_h,
             );
+            // Only the later waves tick their stun in march().
+            for r in &mut d.runners {
+                r.delay = (r.delay - dt).max(0.);
+            }
             if damage > 0. {
                 self.hurt_typed(damage, DamageType::Physical, "守馆奶蛙");
             }
@@ -437,7 +517,7 @@ impl Raid {
         for (id, damage) in hits {
             if let Some(i) = self.mini_frogs.iter().position(|f| f.id == id) {
                 let previous = (self.hit_flash, self.hitmarker_crit);
-                self.damage_mini_frog(i, damage);
+                self.apply_mini_frog_damage(i, damage);
                 (self.hit_flash, self.hitmarker_crit) = previous;
             }
         }
@@ -447,14 +527,14 @@ impl Raid {
             return;
         }
         let s = self.sortie.as_mut().unwrap();
-        s.bank = s.bank.saturating_add(s.value);
         if let Some(d) = s.defense.as_mut() {
+            s.bank = d.cash;
             d.break_time = 0.;
         }
         self.outcome = if won { Result::Won } else { Result::Lost };
-        self.clear_ads();
+        self.cancel_weapon_actions();
     }
-    pub(super) fn defense_progress(&mut self) {
+    pub(super) fn defense_progress(&mut self, dt: f32, skip_loot: bool) {
         if self.finished() {
             return;
         }
@@ -464,10 +544,42 @@ impl Raid {
             self.finish_defense(false);
             return;
         }
+        if d.counter {
+            // A sortie is a voluntary finale. Never count its escort kills
+            // towards the endless ranking or pay an extra clear reward.
+            if d.break_time <= 0.
+                && d.pending < Defense::count_for(d.wave)
+                && !self
+                    .mini_frogs
+                    .iter()
+                    .any(|f| d.troop(f.id) == Troop::Boss && f.hp > 0.)
+            {
+                self.finish_defense(true);
+            }
+            return;
+        }
         if !d.visited || d.break_time > 0. || d.pending > 0 || !self.mini_frogs.is_empty() {
             return;
         }
-        s.value = s.value.saturating_add(500 * d.wave.min(20));
+        // The final pickup for this frame has already been credited. Keep the
+        // player in control until they are done, then pay the wave exactly once.
+        // Ignore an Enter tap on the kill frame (e.g. an insertion skip).
+        if d.loot_time > 0. {
+            d.loot_time = (d.loot_time - dt).max(0.);
+            if !skip_loot && !s.loot.is_empty() && d.loot_time > 0. {
+                return;
+            }
+            d.loot_time = 0.;
+        } else if !s.loot.is_empty() {
+            // The wave already counts while the player is collecting packs.
+            // Rewards and the draft still wait for the end of scavenging.
+            d.record_clear(self.mini_frogs_defeated);
+            d.loot_time = LOOT_WINDOW;
+            return;
+        }
+        let reward = d.wave_reward();
+        s.value = s.value.saturating_add(reward);
+        d.cash = d.cash.saturating_add(reward);
         d.reward(self.mini_frogs_defeated as u32);
         self.ads = 0.;
         self.ads_toggled = false;

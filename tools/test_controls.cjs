@@ -87,7 +87,7 @@ const grant=()=>{document.pointerLockElement=canvas; document.send('pointerlockc
 const deny=()=>document.send('pointerlockerror');
 canvas.requestPointerLock=grant;
 vm.runInNewContext(readFileSync(require.resolve('../web/controls.js'),'utf8'),{
-  window,document,wasm_memory,location:{protocol:'http:'},load(){},setTimeout(){},
+  window,document,wasm_memory,TextEncoder,TextDecoder,location:{protocol:'http:'},load(){},setTimeout(){},
   miniquad_add_plugin:plugin=>plugin.register_plugin({env}),
 });
 for (const fps of [91,78,67,13]) {
@@ -277,6 +277,47 @@ assert.equal(data.get('nanhu.settings.v1'),'360');
 assert.equal(env.nanhu_preferences(330),1);
 assert.equal(data.get('nanhu.settings.v1'),'362');
 console.log('Passed: independent record fields, old settings, blocked reads and subsequent saves');
+// Checkpoint writes compare the loaded bytes, even when another tab has
+// already cleared a run. Quota errors are retryable; a stale slot is not.
+{
+  const memory = wasm_memory.buffer, previous = window.localStorage;
+  wasm_memory.buffer = new ArrayBuffer(128);
+  const bytes = new Uint8Array(wasm_memory.buffer);
+  const saved = new Map();
+  window.localStorage = {
+    getItem: k => saved.get(k) ?? null,
+    setItem: (k,v) => saved.set(k,v)
+  };
+  assert.equal(env.nanhu_guard_load(0,0),0);
+  bytes.set(new TextEncoder().encode('abcxyz'));
+  assert.equal(env.nanhu_guard_save(0,0,0,3),1);
+  assert.equal(env.nanhu_guard_load(0,0),3);
+  assert.equal(env.nanhu_guard_load(8,2),-1);
+  assert.equal(env.nanhu_guard_load(8,3),3);
+  assert.equal(env.nanhu_guard_save(8,3,3,3),1);
+  assert.equal(env.nanhu_guard_save(8,3,0,3),-1);
+  assert.equal(saved.get('nanhu.defense.v1'),'xyz');
+  const bankKey = 'nanhu.extraction.v3';
+  saved.set(bankKey, 'other tab');
+  assert.equal(env.nanhu_guard_save(3,3,0,3,0,3),-1);
+  assert.equal(saved.get('nanhu.defense.v1'),'xyz');
+  saved.delete(bankKey);
+  window.localStorage.setItem = (key,v) => {
+    if (key === bankKey) throw new Error('quota');
+    saved.set(key,v);
+  };
+  assert.equal(env.nanhu_guard_save(3,3,0,3,0,3),0);
+  assert.equal(saved.get('nanhu.defense.v1'),'xyz');
+  window.localStorage.setItem = (k,v) => saved.set(k,v);
+  assert.equal(env.nanhu_guard_save(3,3,0,3,3,3),1);
+  assert.equal(saved.get(bankKey),'xyz');
+  assert.equal(saved.get('nanhu.defense.v1'),'abc');
+  window.localStorage.setItem = () => { throw new Error('quota'); };
+  assert.equal(env.nanhu_guard_save(0,3,3,3),0);
+  assert.equal(saved.get('nanhu.defense.v1'),'abc');
+  window.localStorage = previous;
+  wasm_memory.buffer = memory;
+}
 Object.defineProperty(window,'localStorage',{get(){throw new Error("disabled");}});
 assert.equal(env.nanhu_store(1,2,3),0);
 assert.equal(env.nanhu_preferences(328),0);
@@ -302,6 +343,11 @@ env.nanhu_motor(4,2,24000,0.08,1.2);
 assert.equal(motors.length,1);
 assert.equal(motors[0].playbackRate.value,1.2);
 assert.equal(motors[0].node.gain.value,0.08);
+env.nanhu_wind(4,2,24000,0.03);
+env.nanhu_wind(4,2,24000,0.05);
+assert.equal(motors.length,2);
+assert.equal(motors[1].node.gain.value,0.05);
+assert.equal(motors[0].node.gain.value,0.08);
 assert.equal(env.nanhu_music(0.08),1);
 assert.equal(music.volume,0.08);
 music.currentTime=17;
@@ -319,6 +365,9 @@ assert.deepEqual(sample(),[0,0]);
 move(8,9);
 env.nanhu_mode(2);
 assert.equal(motors[0].stopped,true);
+assert.equal(motors[1].stopped,true);
+env.nanhu_wind(4,2,24000,0.03);
+assert.equal(motors.length,2);
 env.nanhu_thump(4,2,24000);
 assert.equal(hits.length,1);
 env.nanhu_music(0.04);
@@ -366,14 +415,25 @@ env.nanhu_event(1);
 assert.equal(message.textContent,'');
 env.nanhu_event(0);
 assert.ok(message.textContent);
+env.nanhu_touch(64 | 256);
+env.nanhu_touch(-3);
+assert.equal(message.textContent,'');
+env.nanhu_touch(64);
+assert.ok(message.textContent);
 move(50,200); assert.deepEqual(sample(),[0,0]);
 click(840,650); move(854,640,1); window.send('mouseup',{button:0});
 move(100,200);
 assert.deepEqual(sample(),[14,-10]);
 key('KeyV'); assert.equal(env.nanhu_status(),1);
 env.nanhu_motor(4,2,24000,0.08,1.2);
+env.nanhu_wind(4,2,24000,0.03);
+env.nanhu_wind(4,2,24000,0);
+assert.equal(motors[3].stopped,true);
+assert(!motors[2].stopped);
+env.nanhu_wind(4,2,24000,0.03);
 window.send('blur'); assert.equal(env.nanhu_status(),0);
-assert.equal(motors[1].stopped,true);
+assert.equal(motors[2].stopped,true);
+assert.equal(motors[4].stopped,true);
 assert.equal(music.paused,true);
 assert.match(canvas['aria-label'],/已暂停/);
 assert.equal(music.volume,0);

@@ -26,6 +26,7 @@ pub(crate) mod majors;
 mod mini_walls;
 mod naiwa;
 mod navigation;
+pub(crate) mod reload;
 mod support;
 mod touch;
 pub(crate) mod vfx;
@@ -940,6 +941,7 @@ struct Input {
     cycle_dir: i8,
     toggle_briefing: bool,
     dismiss_briefing: bool,
+    skip_loot: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Result {
@@ -1694,6 +1696,7 @@ impl Game {
             cycle_dir,
             toggle_briefing: !self.raid.extracting() && is_key_pressed(K),
             dismiss_briefing: is_key_pressed(Enter) || is_key_pressed(Space),
+            skip_loot: is_key_pressed(Enter),
         };
         let cam = self.camera(&scene.walls);
         let cam_fwd = (cam.target - cam.position).normalize_or_zero();
@@ -3067,6 +3070,11 @@ impl Raid {
         }
     }
     fn damage_mini_frog(&mut self, idx: usize, dmg: f32) -> bool {
+        let dmg = self.guard_player_damage(idx, dmg);
+        self.apply_mini_frog_damage(idx, dmg)
+    }
+
+    fn apply_mini_frog_damage(&mut self, idx: usize, dmg: f32) -> bool {
         if idx >= self.mini_frogs.len() {
             return false;
         }
@@ -4524,7 +4532,12 @@ impl Raid {
         }
         self.start_cast(traversal::CastKind::Fire, 0.22, kind.color());
         self.shot_sound = Some(kind);
-        if sniper {
+        // Empty AWP owns one extended open/close action. Running a normal
+        // bolt cycle first would add 0.9 s and eject the same casing twice.
+        let empty_reload = self.extracting()
+            && (!sniper || model == Some(31))
+            && self.magazine.after_shot(kind, self.ammo[idx]);
+        if sniper && !empty_reload {
             self.begin_bolt();
         }
         let (ray_o, ray_d) = self.aim_ray();
@@ -4541,7 +4554,10 @@ impl Raid {
         } else {
             self.apply_aim_assist(ray_o, ray_d, world_aim)
         };
-        let back_origin = if self.player_first_person {
+        let back_origin = if self.player_first_person && self.extracting() {
+            // A cover edge can be even closer than the viewmodel near plane.
+            ray_o
+        } else if self.player_first_person {
             ray_o + ray_d * 0.15
         } else {
             xyz(
@@ -4569,14 +4585,18 @@ impl Raid {
             FirearmKind::RocketLauncher => (1, 0.004, 58., 2.5),
             FirearmKind::Flamethrower => (2, 0.11, 27., 0.62),
         };
-        let (pellets, base_spread, spd, life) = if let Some(g) = profile {
-            let (spd, life) = match model {
-                Some(34) => (80., 0.085),
-                Some(17..=20) => (108., 0.55),
-                Some(21..=29) => (154., 1.15),
-                _ => (spd, life),
+        let (pellets, base_spread, spd, life) = if let Some((id, g)) = model.zip(profile) {
+            // Armoury shots fly faster but retain their previous maximum range.
+            let (speed, range) = match id {
+                0..=9 => (400., 120. * 0.85),
+                10..=16 => (450., 120. * 0.85),
+                17..=20 => (380., 108. * 0.55),
+                21..=29 => (650., 154. * 1.15),
+                30..=33 => (900., 225. * 1.65),
+                34 => (80., 80. * 0.085),
+                _ => (spd, spd * life),
             };
-            (g.pellets, g.spread, spd, life)
+            (g.pellets, g.spread, speed, range / speed)
         } else {
             (pellets, base_spread, spd, life)
         };
@@ -4784,19 +4804,6 @@ impl Raid {
         // Save the exact collision point before the projectile disappears.
         let mut stopped = Vec::new();
         let solo = self.extracting();
-        let mut stop = |pr: &FirearmProj, ev: HitEvent| {
-            if solo && pr.kind == FirearmKind::SniperRifle {
-                let p = match &ev {
-                    HitEvent::Frog(p, _)
-                    | HitEvent::Mini(_, p, _)
-                    | HitEvent::Student(_, p, _)
-                    | HitEvent::Building(_, p, _)
-                    | HitEvent::Ground(p, _) => *p,
-                };
-                stopped.push(extraction::Wake::from_shot(pr, p));
-            }
-            hits.push(ev);
-        };
         let targets = naiwa::Targets::new(self);
         let leader = self.leader_target();
         let minis: [Option<_>; extraction::ACTOR_CAP] = std::array::from_fn(|i| {
@@ -4806,9 +4813,76 @@ impl Raid {
         });
         let students = &self.assimilated_students;
         let mut projs = std::mem::take(&mut self.firearm_projs);
+        let sweep = |prev: Vec3, end: Vec3, kind: FirearmKind| {
+            let mut best: Option<(f32, Vec3, HitEvent)> = None;
+            let mut offer = |q: Vec3, ev: HitEvent| {
+                let d2 = prev.distance_squared(q);
+                if best.as_ref().is_none_or(|(bd, _, _)| d2 < *bd) {
+                    best = Some((d2, q, ev));
+                }
+            };
+            // 1. Assimilated Classmates (purify shield hits).
+            for st in students {
+                let gy = ground(st.pos);
+                if let Some(q) =
+                    segment_hits_cylinder_inv(prev, end, st.pos, gy - 0.15, gy + 2.6, 1.85)
+                {
+                    offer(q, HitEvent::Student(st.id, q, kind));
+                }
+            }
+            // 2. Use the same animated volumes as the reticle.
+            for (id, pose) in minis.iter().flatten() {
+                let hit = if let Some((leader_id, target)) = &leader
+                    && id == leader_id
+                {
+                    target.first_hit(prev, end)
+                } else {
+                    pose.first_hit(prev, end)
+                };
+                if let Some(q) = hit {
+                    offer(q, HitEvent::Mini(*id, q, kind));
+                }
+            }
+            // 3. Animated boss, including its active weak point.
+            if let Some(q) = targets.first_hit(prev, end) {
+                offer(q, HitEvent::Frog(q, kind));
+            }
+            if let Some(q) = self.hall_hit(prev, end) {
+                offer(q, HitEvent::Building(6, q, kind));
+            }
+            if solo {
+                // Match the reticle's outdoor sampling interval. At 30 fps
+                // one sniper step spans 30 m, potentially crossing a building
+                // and a target behind it. Hall fixtures use exact hits above.
+                let end = best.as_ref().map_or(end, |(_, q, _)| *q);
+                let steps = (prev.distance(end) / 0.9).ceil() as usize;
+                for i in 1..=steps {
+                    let p = prev.lerp(end, i as f32 / steps as f32);
+                    let event = if let Some(id) = self.hit_building_at(p) {
+                        HitEvent::Building(id, p, kind)
+                    } else if p.y <= ground(p.xz()) + 0.12 {
+                        HitEvent::Ground(p, kind)
+                    } else {
+                        continue;
+                    };
+                    best = Some((prev.distance_squared(p), p, event));
+                    break;
+                }
+            }
+            best
+        };
         projs.retain_mut(|pr| {
-            pr.age += dt;
-            if pr.age >= pr.life {
+            // A low-frame-rate tick can include the entire last part of a
+            // sortie shot. Sweep that part up to its range before retiring it.
+            let travel = if solo {
+                dt.min((pr.life - pr.age).max(0.))
+            } else {
+                dt
+            };
+            let first = pr.age <= 1e-5;
+            let prev = if first && !solo { pr.origin } else { pr.pos };
+            pr.age += travel;
+            if !solo && pr.age >= pr.life {
                 return false;
             }
             match pr.kind {
@@ -4817,67 +4891,42 @@ impl Raid {
                 FirearmKind::Flamethrower => pr.vel.y += 2.6 * dt,
                 _ => {}
             }
-            let old_pos = pr.pos;
-            let prev = if pr.age <= dt + 1e-5 {
-                pr.origin
+            pr.pos += pr.vel * travel;
+            // The shot is zeroed from the muzzle, not the eye. Check the
+            // space up to the muzzle first, then trace the actual flight.
+            // A single eye-to-end chord cuts across the path at low FPS.
+            let best = if solo && first && pr.origin != prev {
+                sweep(pr.origin, prev, pr.kind)
             } else {
-                old_pos
-            };
-            pr.pos += pr.vel * dt;
-            // Pick the closest swept-segment target hit along prev -> pr.pos.
-            let mut best: Option<(f32, HitEvent)> = None;
-            let mut offer = |q: Vec3, ev: HitEvent| {
-                let d2 = prev.distance_squared(q);
-                if best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
-                    best = Some((d2, ev));
-                }
-            };
-            // 1. Assimilated Classmates (purify shield hits).
-            for st in students {
-                let gy = ground(st.pos);
-                if let Some(q) =
-                    segment_hits_cylinder_inv(prev, pr.pos, st.pos, gy - 0.15, gy + 2.6, 1.85)
-                {
-                    offer(q, HitEvent::Student(st.id, q, pr.kind));
-                }
+                None
             }
-            // 2. Use the same animated volumes as the reticle.
-            for (id, pose) in minis.iter().flatten() {
-                let hit = if let Some((leader_id, target)) = &leader
-                    && id == leader_id
-                {
-                    target.first_hit(prev, pr.pos)
-                } else {
-                    pose.first_hit(prev, pr.pos)
-                };
-                if let Some(q) = hit {
-                    offer(q, HitEvent::Mini(*id, q, pr.kind));
-                }
+            .or_else(|| sweep(prev, pr.pos, pr.kind));
+            if solo && pr.kind == FirearmKind::SniperRifle && (best.is_some() || pr.age >= pr.life)
+            {
+                let end = best.as_ref().map_or(pr.pos, |(_, q, _)| *q);
+                stopped.push(extraction::Wake::from_shot(pr, end));
             }
-            // 3. Animated boss, including its active weak point.
-            if let Some(q) = targets.first_hit(prev, pr.pos) {
-                offer(q, HitEvent::Frog(q, pr.kind));
-            }
-            if let Some(q) = self.hall_hit(prev, pr.pos) {
-                offer(q, HitEvent::Building(6, q, pr.kind));
-            }
-            if let Some((_, ev)) = best {
-                stop(pr, ev);
+            if let Some((_, _, ev)) = best {
+                hits.push(ev);
                 return false;
+            }
+            if solo {
+                return pr.age < pr.life;
             }
             // 4. Check all 14 Nanhu Campus building zones (Boxue + 8 landmarks).
             let mid = prev.lerp(pr.pos, 0.5);
             let mid_bid = self.hit_building_at(mid);
             if let Some(bid) = mid_bid.or_else(|| self.hit_building_at(pr.pos)) {
-                stop(
-                    pr,
-                    HitEvent::Building(bid, if mid_bid.is_some() { mid } else { pr.pos }, pr.kind),
-                );
+                hits.push(HitEvent::Building(
+                    bid,
+                    if mid_bid.is_some() { mid } else { pr.pos },
+                    pr.kind,
+                ));
                 return false;
             }
             // 5. Check ground impact.
             if pr.pos.y <= ground(pr.pos.xz()) + 0.12 {
-                stop(pr, HitEvent::Ground(pr.pos, pr.kind));
+                hits.push(HitEvent::Ground(pr.pos, pr.kind));
                 return false;
             }
             true
@@ -6151,6 +6200,88 @@ mod tests {
             time: INTRO,
             ..Default::default()
         }
+    }
+    fn aim_at_near_frog(r: &mut Raid, dist: f32) {
+        r.spawn_mini_frogs(1, false);
+        let f = &mut r.mini_frogs[0];
+        f.pos = r.player + Vec2::Y * dist;
+        f.y = 0.;
+        f.yaw = PI;
+        f.hop_phase = 0.;
+        f.student = usize::MAX;
+        let target = f.center();
+        let origin = xyz(r.player, r.player_eye_h);
+        let forward = (target - origin).normalize();
+        r.aim_cam_pos = origin;
+        r.aim_cam_fwd = forward;
+        r.aim_cam_right = forward.cross(Vec3::Y).normalize();
+        r.aim_cam_up = r.aim_cam_right.cross(forward);
+        let (_, t) = r.resolve_aim_point(origin, forward);
+        assert!(t < target.distance(origin));
+    }
+
+    #[test]
+    fn close_shot_hits_the_aimed_frog_at_different_frame_rates() {
+        let mut g = Game::default();
+        let mut misses = vec![];
+        for hz in [30, 60, 144] {
+            for id in [12, 23, 24, 31] {
+                for ads in [0., 1.] {
+                    for dist in [0.8, 1., 1.2, 1.4, 1.6, 1.8, 2., 2.2, 2.5, 3.] {
+                        g.store = Default::default();
+                        g.store.guns[id] = 1;
+                        g.store.equip(id);
+                        g.deploy(0);
+                        let r = &mut g.raid;
+                        let k = if id == 31 {
+                            FirearmKind::SniperRifle
+                        } else {
+                            FirearmKind::Smg
+                        };
+                        r.equipped_firearm = Some(k);
+                        assert_eq!(r.gun_id(k), Some(id));
+                        r.ads = ads;
+                        aim_at_near_frog(r, dist);
+                        let ammo = r.ammo[k.index()];
+                        r.fire_firearm(k);
+                        assert_eq!(r.ammo[k.index()] + 1, ammo);
+                        r.step_firearms(1. / hz as f32, 120);
+                        if r.mini_frogs.first().is_some_and(|f| f.hp >= f.max_hp) {
+                            misses.push((id, ads, dist, hz));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(misses.is_empty(), "misses {misses:?}");
+    }
+
+    #[test]
+    fn close_shot_cannot_skip_cover_between_eye_and_muzzle() {
+        let mut g = Game::default();
+        g.deploy_defense(0);
+        let r = &mut g.raid;
+        // Looking along the edge of the tall barricade, the crosshair
+        // clears the corner but the long hip-fired barrel crosses the box.
+        r.player = pt(4.4, -145.85);
+        r.player_h = ground(r.player);
+        r.player_eye_h = r.player_h + 1.64;
+        let k = FirearmKind::SniperRifle;
+        r.equipped_firearm = Some(k);
+        aim_at_near_frog(r, 4.);
+        let target = r.mini_frogs[0].center();
+        let eye = r.aim_cam_pos;
+        assert!(r.hall_hit(eye, target).is_none());
+        r.fire_firearm(k);
+        let muzzle = r.firearm_projs[0].pos;
+        let cover = r.hall_hit(eye, muzzle).unwrap();
+        assert!(r.hall_hit(muzzle, target).is_none());
+        r.step_firearms(1. / 30., 120);
+        assert!(r.firearm_projs.is_empty());
+        assert_eq!(r.mini_frogs[0].hp, r.mini_frogs[0].max_hp);
+        let wake = r.sniper_wakes()[0];
+        assert!(wake.end.distance(cover) < 0.001);
+        assert_eq!(wake.start, wake.end);
     }
     #[test]
     fn damaged_buildings_settle_and_leave_the_camera_still() {

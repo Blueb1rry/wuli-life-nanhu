@@ -109,6 +109,9 @@ pub(crate) const KNIVES: [&str; 23] = [
     "直刀",
 ];
 pub(crate) const DEFAULT_GUNS: [usize; 2] = [12, 31];
+/// Exhibition order only. The full catalogue above also defines the persistent
+/// inventory layout and the IDs used by saved defense rounds.
+pub(crate) const FIELD_GUNS: [usize; 4] = [23, 24, 12, 31];
 pub(crate) const ITEMS: [&str; 3] = ["通用弹", "狙击弹", "急救包"];
 pub(crate) const STEP: [u32; 3] = [30, 5, 1];
 pub(crate) const PRICE: [u32; 3] = [120, 180, 160];
@@ -191,6 +194,11 @@ impl Armory {
     /// A defense round borrows the loadout and uses its own resupplies.
     pub fn defense_bag(&self) -> Bag {
         let mut bag = self.bag();
+        for (i, gun) in bag.guns.iter_mut().enumerate() {
+            if self.enabled[i] && self.plan[i] > 0 && FIELD_GUNS.contains(&self.selected[i]) {
+                *gun = Some(self.selected[i]);
+            }
+        }
         if bag.guns == [None, None] {
             bag.guns[0] = Some(DEFAULT_GUNS[0]);
         }
@@ -276,17 +284,28 @@ impl Armory {
         if self.guns[id] == 0 {
             return "暂无库存，请先购买".into();
         }
+        let i = self.select_gun(id);
+        if self.stock[i] == 0 {
+            format!("已选择 {}，出发前请补充{}", GUNS[id].name, ITEMS[i])
+        } else {
+            format!("已装备 {}    /    出击键 {}", GUNS[id].name, i + 1)
+        }
+    }
+    pub fn borrow_gun(&mut self, id: usize) -> String {
+        if !FIELD_GUNS.contains(&id) {
+            return "无法装备".into();
+        }
+        let i = self.select_gun(id);
+        format!("守馆借用 {}    /    出击键 {}", GUNS[id].name, i + 1)
+    }
+    fn select_gun(&mut self, id: usize) -> usize {
         let i = slot(id);
         self.selected[i] = id;
         self.enabled[i] = true;
         if self.plan[i] == 0 {
             self.plan[i] = STEP[i];
         }
-        if self.stock[i] == 0 {
-            format!("已选择 {}，出发前请补充{}", GUNS[id].name, ITEMS[i])
-        } else {
-            format!("已装备 {}    /    出击键 {}", GUNS[id].name, i + 1)
-        }
+        i
     }
     pub fn owns(&self, id: usize) -> bool {
         id < KNIVES.len() && self.knives & (1 << id) != 0

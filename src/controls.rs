@@ -230,6 +230,17 @@ impl Controls {
     pub fn down(&self, k: KeyCode) -> bool {
         is_key_down(k) && !self.ignore.contains(&k)
     }
+    pub(crate) fn combat_crouch(&self) -> bool {
+        let left = self.down(KeyCode::LeftControl);
+        let right = self.down(KeyCode::RightControl);
+        #[cfg(target_os = "windows")]
+        return windows_keys::crouch_held(left, right);
+        #[cfg(not(target_os = "windows"))]
+        {
+            left || right
+        }
+    }
+
     fn dragging(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
@@ -280,6 +291,10 @@ impl Controls {
         self.paused_for_focus = false;
         self.mode = Mode::Paused;
         self.apply();
+    }
+    pub(crate) fn resume_mission(&mut self, planning: bool) {
+        self.planning = planning;
+        self.resume();
     }
     pub(crate) fn resume(&mut self) {
         self.paused_for_focus = false;
@@ -342,6 +357,22 @@ impl Controls {
         };
         self.ignore
             .retain(|k| is_key_down(*k) && !is_key_pressed(*k));
+        // A fresh sprint request cancels an existing crouch. Leave a fresh
+        // Ctrl press alone, including a deliberate crouch during a burst.
+        #[cfg(target_os = "windows")]
+        if active
+            && self.mode == Mode::Playing
+            && g.raid.extracting()
+            && g.motion.stance == traversal::Stance::Squat
+            && self.down(KeyCode::W)
+            && is_key_pressed(KeyCode::LeftShift)
+        {
+            for key in [KeyCode::LeftControl, KeyCode::RightControl] {
+                if self.down(key) && !is_key_pressed(key) {
+                    self.ignore.insert(key);
+                }
+            }
+        }
         let click = is_mouse_button_pressed(MouseButton::Left);
         self.block_held_fire &= is_mouse_button_down(MouseButton::Left) && !click;
         let esc = is_key_pressed(KeyCode::Escape);
@@ -422,11 +453,18 @@ impl Controls {
                 }
                 Mode::Playing => {
                     if g.raid.planning() {
+                        g.prepare_defense_resume(scene);
                         *hide = false;
                         if esc {
                             self.mode = Mode::Paused;
                         } else {
                             g.raid.plan_input(get_frame_time().min(0.1));
+                            if is_mouse_button_pressed(MouseButton::Left)
+                                || is_mouse_button_released(MouseButton::Left)
+                                || get_last_key_pressed().is_some()
+                            {
+                                g.guard_changed();
+                            }
                             g.settle_bag();
                         }
                     } else if self.planning {
@@ -569,6 +607,9 @@ impl Controls {
             }
         }
         g.map = matches!(self.mode, Mode::Map | Mode::Directory);
+        if self.mode == Mode::Paused && g.raid.planning() {
+            g.raid.cancel_plan_drag();
+        }
         let switched_plan = self.planning != g.raid.planning();
         self.planning = g.raid.planning();
         if switched_plan

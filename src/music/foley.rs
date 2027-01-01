@@ -17,6 +17,28 @@ pub(super) fn rifle(variant: u16) -> &'static [u8] {
     RIFLES[variant as usize % RIFLES.len()]
 }
 
+pub(super) fn effect_gain(gain: f32) -> f32 {
+    let gain = gain.clamp(0., 0.54);
+    1.5 * gain / (0.27 + gain)
+}
+
+// Leave headroom for the soundtrack (0.30) and simultaneous cues. Scale
+// the entire waveform together so the sharp attack never hard-clips.
+pub(super) fn level(mut pcm: Vec<f32>, gain: f32, ceiling: f32) -> Vec<f32> {
+    let fade = (super::RATE * 6 / 1000) as f32;
+    let end = pcm.len() - 1;
+    let mut peak = 0.001_f32;
+    for (i, x) in pcm.iter_mut().enumerate() {
+        *x *= (i as f32 / 9.).min(1.) * ((end - i) as f32 / fade).min(1.);
+        peak = peak.max(x.abs());
+    }
+    let scale = ceiling * effect_gain(gain) / peak;
+    for x in &mut pcm {
+        *x *= scale;
+    }
+    pcm
+}
+
 // Linear sample-rate conversion with little-endian reads. The output mix
 // uses 24 kHz everywhere. A short ramp prevents clicks after trimming.
 pub(super) fn recording(bytes: &[u8], rate: f32, gain: f32) -> Vec<f32> {
@@ -53,15 +75,33 @@ pub(super) fn impact(surface: super::invasion::ImpactSound, gain: f32) -> Vec<f3
     }
 }
 
-// Keep a kill audible over a burst without an electronic bell on every hit.
-pub(super) fn hit(killed: bool, gain: f32) -> Vec<f32> {
-    let mut pcm = vec![0.; if killed { 5280 } else { 1680 }];
-    mix(&mut pcm, THUMP, 1.38, 0.37 * gain);
-    mix(&mut pcm, SLAP, 1.15, 0.25 * gain);
-    if killed {
-        mix(&mut pcm[1040..], BRASS, 1.14, 0.33 * gain);
+// Three different wet transients. A normal hit resolves before the next
+// MP7 round. A defeat has a second, longer splash. No game RNG consumed.
+pub(super) fn hit(killed: bool, gain: f32, take: usize) -> Vec<f32> {
+    let (bank, peak): (&[u8], f32) = if killed {
+        (include_bytes!("../../assets/foley/plaza/kill.pcm"), 0.19)
+    } else {
+        (include_bytes!("../../assets/foley/plaza/hit.pcm"), 0.158)
+    };
+    let stride = bank.len() / 3;
+    let start = (take % 3) * stride;
+    level(recording(&bank[start..start + stride], 1., 1.), gain, peak)
+}
+
+#[test]
+fn splashes_rotate_and_leave_room_between_rounds() {
+    for killed in [true, false] {
+        let clips = [0, 1, 2].map(|i| hit(killed, 0.24, i));
+        for (i, clip) in clips.iter().enumerate() {
+            assert!(!clips[..i].contains(clip));
+            assert_eq!(clip, &hit(killed, 0.24, i + 3));
+            assert_eq!((clip[0], clip.last().copied()), (0., Some(0.)));
+            assert!(hit(killed, 0., i).iter().all(|v| *v == 0.));
+            assert!(clip.iter().all(|v| v.abs() < 0.15));
+            assert!(clip.iter().any(|v| v.abs() > 0.1));
+            assert_eq!(clip.len(), if killed { 277 * 24 } else { 80 * 24 });
+        }
     }
-    pcm
 }
 
 #[test]

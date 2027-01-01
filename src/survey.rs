@@ -53,7 +53,7 @@ pub fn fps_shots(g: &mut Game, scene: &Scene) -> Vec<(String, Camera3D)> {
                     6
                 },
             ),
-            ("--defense", "defense", 19),
+            ("--defense", "defense", 28),
             ("--guard-reel", "guard", 420),
             ("--move-reel", "move", 180),
             ("--guard-action", "assault", 240),
@@ -61,6 +61,9 @@ pub fn fps_shots(g: &mut Game, scene: &Scene) -> Vec<(String, Camera3D)> {
             ("--guns", "gun", crate::armory::GUNS.len()),
             ("--actions", "action", 9),
             ("--kit-reel", "kit", 234),
+            ("--field-check", "field", 12),
+            ("--reload-reel", "reload", 8 * 150),
+            ("--dagger-reel", "dagger", 264),
             ("--butterfly", "flip", 270),
             ("--claw", "claw", 270),
             ("--style-reel", "look", 540),

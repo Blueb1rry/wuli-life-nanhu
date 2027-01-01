@@ -541,7 +541,7 @@ mod tests {
             extraction_bank: 5000,
             ..Game::default()
         };
-        click(&mut d, &mut g, tab(8));
+        click(&mut d, &mut g, tab(OUTFITS));
         (d, g)
     }
     fn click(d: &mut Depot, g: &mut Game, r: Rect) {
@@ -605,7 +605,7 @@ mod tests {
         key(&mut d, &mut g, Enter);
         assert_eq!(d.room.bill, Some(look));
         click(&mut d, &mut g, tab(0));
-        assert_eq!(d.section, 8);
+        assert_eq!(d.section, OUTFITS);
         key(&mut d, &mut g, Escape);
         assert_eq!(d.room.bill, None);
         key(&mut d, &mut g, R);

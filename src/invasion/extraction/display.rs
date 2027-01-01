@@ -234,6 +234,7 @@ impl Raid {
         };
         if let Some(t) = target
             && run.hold <= 0.
+            && !self.close_to_mother(t.pos)
             && (!matches!(t.icon, Mark::Target)
                 || self
                     .cover_hit(cam.position, xyz(t.pos, floor(t.pos) + 0.7))
@@ -281,7 +282,9 @@ impl Raid {
         } else if self.fatal_fall {
             "高处落地，生命耗尽"
         } else if let Some(d) = &run.defense {
-            if win {
+            if win && d.counter {
+                "击败奶蛙之母 · 解放南湖"
+            } else if win {
                 "本次守卫完成"
             } else if d.hp <= 0. {
                 "馆藏失守"
@@ -299,8 +302,13 @@ impl Raid {
         ui.surface(x - 224., y - 148., 448., 296.);
         if let Some(d) = &run.defense {
             let score = d.score(self.mini_frogs_defeated);
+            let mode = if d.relaxed {
+                "轻松守馆"
+            } else {
+                "标准守馆"
+            };
             ui.center(
-                &format!("守卫图书馆   /   {title}"),
+                &format!("{mode}   /   第 {} 波   /   {title}", d.wave),
                 x,
                 y - 116.,
                 18.,
@@ -353,8 +361,12 @@ impl Raid {
             );
         }
         ui.tile(x - 192., y - 7., 384., 79., 10., tint(accent, 0.09));
-        let cargo = if run.defense.is_some() {
-            format!("装备已保留     本局收益  +{}", run.value)
+        let cargo = if let Some(d) = &run.defense {
+            format!(
+                "装备已保留    收益 +{}    净额 {:+}",
+                run.value,
+                d.net(run.value)
+            )
         } else if win {
             format!("装备已回收    +{}    物资包 ×{}", run.value, run.packs)
         } else {
@@ -531,7 +543,9 @@ impl Raid {
         }
         // The touch controls own both bottom corners and show the magazine.
         if controls::touch_screen() {
-            ui.surface(right, 98., 180., 38.);
+            // Leave room for the score row from the second wave onwards.
+            let top = 23. + defense::panel_height(run.defense.as_ref().map_or(1, |d| d.wave));
+            ui.surface(right, top, 180., 38.);
             for (x, icon, value, color) in [
                 (
                     right + 12.,
@@ -541,21 +555,21 @@ impl Raid {
                 ),
                 (right + 99., Mark::Shield, self.armor, SKY),
             ] {
-                ui.icon(icon, x, 107., 20., color);
+                ui.icon(icon, x, top + 9., 20., color);
                 ui.center(
                     &format!("{:.0}", value.ceil()),
                     x + 46.,
-                    123.,
+                    top + 25.,
                     17.,
                     color,
                     46.,
                 );
             }
-            ui.surface(right, 140., 180., 32.);
+            ui.surface(right, top + 42., 180., 32.);
             ui.center(
                 &format!("急救包 ×{}", run.kit.meds),
                 right + 90.,
-                162.,
+                top + 64.,
                 16.,
                 MINT,
                 152.,
@@ -610,7 +624,8 @@ impl Raid {
                 131.,
                 false,
             );
-            let action = if self.magazine.reloading() {
+            let action = if let Some(m) = self.reload_motion() {
+                ui.meter(x + 15., bottom + 74., 202., 3., m.progress(), MINT);
                 "换弹中"
             } else if loaded == 0 && reserve == 0 {
                 "找补给"
@@ -658,7 +673,11 @@ impl Raid {
                 ui.center("按住 F 检视", x + 174., bottom + 29., 14., MUTED, 95.);
             }
             ui.center(
-                "左键轻击    右键重击",
+                if run.kit.blade == 0 {
+                    "左键连击    按住连续攻击"
+                } else {
+                    "左键轻击    右键重击"
+                },
                 x + 116.,
                 bottom + 56.,
                 16.,

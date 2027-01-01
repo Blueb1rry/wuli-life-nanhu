@@ -231,6 +231,15 @@ async function run(browser,origin,host){
         touch.state(-14);
         checks.push(!dive.getClientRects().length && up.textContent==='跳跃');
       }
+      // Guard looting and swimming use independent out-of-band messages.
+      const skip=document.querySelector('#skip-loot');
+      touch.state(112);touch.state(-16);touch.state(-13);
+      checks.push(!skip.hidden && up.textContent==='上浮' && hit(dive));
+      touch.state(-17);
+      checks.push(skip.hidden && up.textContent==='上浮');
+      touch.state(-14);touch.state(-16);
+      checks.push(!skip.hidden && !dive.getClientRects().length && up.textContent==='跳跃');
+      touch.state(-17);
       for(const flags of [64,96,112]){
         touch.state(-11);touch.state(flags);
         checks.push(!action.getClientRects().length);

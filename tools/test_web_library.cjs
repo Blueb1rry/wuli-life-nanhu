@@ -113,6 +113,10 @@ async function run(browser,origin,width,height) {
     assert.deepEqual(tools,portrait?['主武器','狙击','近战','检视']:['主武器','狙击','近战','检视','广播']);
     await tap('#spells .solo-only[data-code=Digit3]');
     await page.waitForFunction(()=>document.querySelector('#weapon span').textContent==='近战');
+    assert.equal(await page.locator('#weapon strong').textContent(),'匕首');
+    assert(await page.locator('#scope').isHidden(),'the dagger has no heavy strike');
+    await tap('#fire');
+    await shot('dagger');
     // Releasing a hidden palette must not strand the inspection key.
     await tap('#skills');
     const cdp = await ctx.newCDPSession(page);
@@ -131,6 +135,7 @@ async function run(browser,origin,width,height) {
     assert.deepEqual(await page.evaluate(()=>window.heldEvents),['keydown','keyup']);
     await tap('#swap');
     await page.waitForFunction(()=>document.querySelector('#weapon strong').textContent==='MP7');
+    assert(await page.locator('#scope').isVisible(),'returning to a gun must restore the scope');
     await tap('#play .top [data-code=KeyH]');
     await tap('#play .top [data-code=KeyM]');await page.waitForSelector('#glcanvas[data-mode=map]');
     await tap('#panels [data-code=Escape]');await page.waitForSelector('#glcanvas[data-mode=playing]');
@@ -151,6 +156,66 @@ async function run(browser,origin,width,height) {
       assert.match(await page.locator('#record-warning').textContent(),/无法读取/);
       console.log('PASS',width,'stale tab and corrupt save protection');
     }
+    // A synthetic, already settled first wave in this disposable profile.
+    // Resume it through the ordinary library menu. Only a successful build
+    // may change the warehouse or add a tower to the next checkpoint.
+    const guard = 'nanhu.defense.v1';
+    const checkpoint = {
+      version:1, wave:1, control:100, grants:0, towers:[], bonuses:Array(9).fill(0),
+      surge:null, choices:null, drop_index:0, pos:[-3.25,-23], height:5.4, yaw:0,
+      pitch:0, head_pitch:0, first_person:true, life:100, armor:80, time:65,
+      kills:12, earnings:500, packs:0, loot:[], meds:1, blade:0, glove:0, skin:0,
+      equipped:0, guns:[12,null], loaded:[40,0], ammo:[120,0], extra:[0,0]
+    };
+    await page.addInitScript(({bank,snapshot,guard,checkpoint})=>{
+      localStorage.setItem(bank,snapshot);
+      localStorage.setItem(guard,JSON.stringify({version:1,revision:1,history:[],checkpoint:JSON.stringify(checkpoint)}));
+    },{bank,snapshot,guard,checkpoint});
+    await page.reload();await menu('title');await wait();await enter();
+    await hit(128,389,486);await page.waitForSelector('#glcanvas[data-mode=planning]');await wait();
+    const towers = () => page.evaluate(k=>JSON.parse(JSON.parse(localStorage.getItem(k)).checkpoint).towers,guard);
+    const scale = Math.min(w/1160,h/664);
+    const point = (x,y) => portrait?[width-y,x]:[x,y];
+    const contact = (id,dx) => {
+      // Start on valid paving north of the first barricade so that an
+      // accidental purchase on press would really be accepted.
+      const [x,y] = point(w/2+dx*h,h*.24);
+      return {id,x,y};
+    };
+    const fingers = async (type,...touchPoints) => {
+      await cdp.send('Input.dispatchTouchEvent',{type,touchPoints});
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    };
+    await page.touchscreen.tap(...point(88*scale,148*scale));await wait();
+    await shot('planning');
+    await fingers('touchStart',contact(11,0));
+    await fingers('touchMove',contact(11,.12));
+    await fingers('touchEnd');
+    assert.deepEqual(await towers(),[],'drag bought a tower');
+    assert.equal(await read(),snapshot);
+    await shot('pan');
+    await fingers('touchStart',contact(11,-.09));
+    await fingers('touchStart',contact(11,-.09),contact(12,.09));
+    await fingers('touchMove',contact(11,-.17),contact(12,.17));
+    await fingers('touchEnd');
+    assert.deepEqual(await towers(),[],'pinch bought a tower');
+    assert.equal(await read(),snapshot);
+    await shot('pinch');
+    // Verify the camera moved and actually zoomed via the resulting world
+    // coordinates, not just via DOM events. At the original 153 m height
+    // the drag shifts the centre by 17.3 m and this tap is 24.5 m north.
+    await page.touchscreen.tap(...point(w/2,h*.33));
+    await page.waitForFunction(k=>JSON.parse(JSON.parse(localStorage.getItem(k)).checkpoint).towers.length>0,guard);
+    await wait();
+    const placed = await towers();
+    assert.equal(placed.length,1,'a single tap should place exactly once');
+    assert.equal(placed[0].kind,0);
+    const [x,z] = placed[0].pos;
+    assert(Math.abs(x+17.3)<1.1,'incorrect pan: '+x);
+    assert(z > -138 && z < -122,'incorrect pinch zoom: '+z);
+    assert.equal(Number((await read()).split(' ')[1]),Number(snapshot.split(' ')[1])-500);
+    await shot('placed');
+    console.log('PASS',width,'planning pan, pinch and single paid placement',placed[0].pos);
     assert.deepEqual(errors,[]);
   } catch(e){await shot('failed');throw e;} finally {await ctx.close();}
 }

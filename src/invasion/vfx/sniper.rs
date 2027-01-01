@@ -6,12 +6,17 @@ use super::*;
 pub(super) struct BoltPose {
     pub(super) shoulder: f32,
     hand: f32,
-    lift: f32,
-    slide: f32,
+    pub(super) lift: f32,
+    pub(super) slide: f32,
     ejection: Option<f32>,
 }
 impl BoltPose {
     pub(super) fn new(raid: &Raid, kind: FirearmKind) -> Self {
+        if kind == FirearmKind::SniperRifle
+            && let Some(m) = raid.reload_motion().filter(|m| m.id == 31 && m.empty)
+        {
+            return Self::empty_reload(m);
+        }
         let Some(t) = raid.bolt_age().filter(|_| kind == FirearmKind::SniperRifle) else {
             return Self::default();
         };
@@ -24,11 +29,32 @@ impl BoltPose {
             ejection: (0.43..0.84).contains(&t).then_some(t - 0.43),
         }
     }
+    // Open once on the last shot and park the carriage at the back
+    // until the fresh magazine is in place. The right hand supports
+    // the rifle at its grip while the left hand changes the magazine.
+    fn empty_reload(m: crate::invasion::reload::ReloadMotion) -> Self {
+        let t = m.elapsed;
+        let ramp = |a, b| smoothstep_f32(a, b, t);
+        let push = m.chamber.unwrap_or(m.seat);
+        let open = m.back - 0.15;
+        Self {
+            shoulder: ramp(0.10, open) - ramp(m.back + 0.08, m.eject + 0.09) + ramp(m.seat, push)
+                - ramp(m.close, m.grip),
+            hand: ramp(0.07, open) - ramp(m.back + 0.035, m.eject) + ramp(m.seat, push)
+                - ramp(m.close + 0.035, m.grip),
+            lift: ramp(open, open + 0.08) - ramp(m.close - 0.107, m.close),
+            slide: ramp(open + 0.067, m.back) - ramp(push, m.close - 0.087),
+            ejection: (m.casing && (m.back..m.back + 0.41).contains(&t)).then_some(t - m.back),
+        }
+    }
+    pub(super) fn grasp(&self, hand: &mut hands::Hand, pose: &WeaponPose, palm: Vec3) {
+        hand.hold_bolt(pose, palm, self.hand);
+    }
     fn pivot(&self) -> Vec3 {
-        vec3(0.046, 0.052, 0.121 + self.slide * 0.133)
+        vec3(0.003, 0.056, 0.077 + self.slide * 0.133)
     }
     fn handle(&self) -> Vec3 {
-        self.pivot() + Quat::from_rotation_z(self.lift * 0.95 - 0.41) * vec3(0.107, 0., 0.018)
+        self.pivot() + Quat::from_rotation_z(self.lift * 0.95 - 0.41) * vec3(0.079, 0., -0.002)
     }
     pub(super) fn palm(&self, pose: &WeaponPose) -> Vec3 {
         let home = pose.grip_r;
@@ -44,46 +70,48 @@ pub(super) fn hardware(batch: &mut VfxBatch, raid: &Raid, kind: FirearmKind, pos
     let b = BoltPose::new(raid, kind);
     let world = |p: Vec3| pose.origin + pose.rot * (p * pose.scale);
     let size = pose.scale;
-    let port = vec3(0.045, 0.053, 0.072);
-    batch.push_box_uv(
-        world(port),
-        vec3(0.006, 0.05, 0.155) * size,
-        pose.rot,
-        QUAD_TL,
-        c(0x181f24),
-    );
-    let pivot = b.pivot();
-    let knob = b.handle();
     const RAW_METAL: [f32; 4] = [-2.; 4];
-    let metal = c(0x9dacb8);
-    batch.push_cyl_uv(
-        world(pivot - Vec3::Z * 0.12),
-        world(pivot + Vec3::Z * 0.021),
-        0.017 * size,
-        0.017 * size,
-        RAW_METAL,
-        metal,
-        10,
-    );
-    batch.push_cyl_uv(
-        world(pivot),
-        world(knob),
-        0.011 * size,
-        0.009 * size,
-        RAW_METAL,
-        metal,
-        9,
-    );
-    let lever = (knob - pivot).normalize() * 0.016;
-    batch.push_cyl_uv(
-        world(knob - lever),
-        world(knob + lever),
-        0.023 * size,
-        0.020 * size,
-        QUAD_TL,
-        WHITE,
-        12,
-    );
+    let port = vec3(0.045, 0.053, 0.072);
+    if raid.gun_id(kind) != Some(31) {
+        batch.push_box_uv(
+            world(port),
+            vec3(0.006, 0.05, 0.155) * size,
+            pose.rot,
+            QUAD_TL,
+            c(0x181f24),
+        );
+        let pivot = b.pivot();
+        let knob = b.handle();
+        let metal = c(0x9dacb8);
+        batch.push_cyl_uv(
+            world(pivot - Vec3::Z * 0.12),
+            world(pivot + Vec3::Z * 0.021),
+            0.017 * size,
+            0.017 * size,
+            RAW_METAL,
+            metal,
+            10,
+        );
+        batch.push_cyl_uv(
+            world(pivot),
+            world(knob),
+            0.011 * size,
+            0.009 * size,
+            RAW_METAL,
+            metal,
+            9,
+        );
+        let lever = (knob - pivot).normalize() * 0.016;
+        batch.push_cyl_uv(
+            world(knob - lever),
+            world(knob + lever),
+            0.023 * size,
+            0.020 * size,
+            QUAD_TL,
+            WHITE,
+            12,
+        );
+    }
     // Use a ballistic arc for the tumbling case. +X points out of the port.
     if let Some(t) = b.ejection {
         let p = world(port + vec3(0.035, 0.012, 0.)) + pose.rot * vec3(1.47, 1.32, -0.35) * t
@@ -224,5 +252,36 @@ pub(super) fn wake(beams: &mut VfxBatch, mut shot: extraction::Wake, cam: &Camer
                 Vec4::ZERO,
             );
         }
+    }
+}
+
+#[test]
+fn empty_reload_bolt_stays_open_and_only_ejects_a_live_shot_case() {
+    use crate::invasion::reload::ReloadMotion;
+    for casing in [false, true] {
+        let m = ReloadMotion::new(31, true);
+        let at = |elapsed| {
+            BoltPose::empty_reload(ReloadMotion {
+                elapsed,
+                casing,
+                ..m
+            })
+        };
+        assert_eq!(at(0.).lift, 0.);
+        assert_eq!(at(0.).slide, 0.);
+        assert_eq!(at(m.back).ejection.is_some(), casing);
+        for t in [m.back, m.eject, m.out, m.enter, m.seat, m.chamber.unwrap()] {
+            assert_eq!(at(t).lift, 1.);
+            assert_eq!(at(t).slide, 1.);
+        }
+        assert_eq!(at(m.out).hand, 0.);
+        assert_eq!(at(m.chamber.unwrap()).hand, 1.);
+        assert!(at(m.seat).ejection.is_none());
+        for t in [m.close, m.duration] {
+            assert_eq!(at(t).lift, 0.);
+            assert_eq!(at(t).slide, 0.);
+        }
+        assert_eq!(at(m.grip).hand, 0.);
+        assert_eq!(at(m.duration).shoulder, 0.);
     }
 }

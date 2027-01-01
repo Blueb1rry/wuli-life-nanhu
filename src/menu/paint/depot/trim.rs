@@ -122,7 +122,7 @@ pub(super) fn backdrop(l: &Layout, r: Rect, tint: u32) {
     }
 }
 
-pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize) {
+pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize, defense: bool) {
     draw_rectangle(0., 0., l.w, l.h, Color::new(0.008, 0.025, 0.046, 0.78));
     l.rect(Rect::new(0., 0., WIDTH, HEIGHT), c(0x0b1826));
     outline(l, Rect::new(0., 0., WIDTH, HEIGHT), 1., 0x29445b);
@@ -136,7 +136,12 @@ pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize) {
     poly((-20., -8.), (-1.5, 1.5), (-1.5, 22.), (-20., 12.), 0x428b93);
     poly((1.5, 1.5), (20., -8.), (20., 12.), (1.5, 22.), 0x54c7b2);
     l.text(f, "仓库商店", 81., 54., 30., WHITE);
-    l.text(f, "南湖突围    /    出击准备", 229., 51., 16., c(DIM));
+    let mode = if defense {
+        "守卫图书馆    /    出击准备"
+    } else {
+        "南湖突围    /    出击准备"
+    };
+    l.text(f, mode, 229., 51., 16., c(DIM));
     if g.stash_warning {
         l.text(f, "本次会话有效", 462., 51., 16., c(SUN));
     }
@@ -162,7 +167,7 @@ pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize) {
         }
         let tone = if sel {
             MINT
-        } else if i == 8 {
+        } else if i == OUTFITS {
             SUN
         } else if hover {
             0xffffff

@@ -279,6 +279,291 @@ fn real_plaza_has_clear_exits_loot_spawns_and_first_shot() {
     assert!(!r.finished());
 }
 
+// Set up the inventory through the same issue path used by extraction.
+// A one-round magazine fires the last shot on the very first simulation tick.
+fn start_reload(id: usize, empty: bool) -> Game {
+    let mut g = round();
+    g.store.guns[id] = 1;
+    g.store.equip(id);
+    let r = &mut g.raid;
+    r.apply_kit(g.store.issue());
+    let gun = WEAPONS[crate::armory::slot(id)];
+    r.equipped_firearm = Some(gun);
+    let size = crate::armory::GUNS[id].mag;
+    let loaded = if empty { 1 } else { size - 1 };
+    r.magazine.preserve_loaded(gun, loaded);
+    r.ammo[gun.index()] = loaded + 7;
+    r.step_sortie(
+        1. / 60.,
+        Input {
+            fire: empty,
+            reload: !empty,
+            ..Default::default()
+        },
+        100,
+    );
+    let m = r.reload_motion().unwrap();
+    assert_eq!(
+        (m.id, m.empty, m.casing, m.elapsed),
+        (id, empty, empty && id == 31, 0.)
+    );
+    assert!(!r.cycling_bolt());
+    g
+}
+
+#[test]
+fn reload_fire_gate_is_exact_on_all_eight_timelines() {
+    for (id, tactical, empty_time) in [
+        (12, 1500, 1900),
+        (24, 1900, 2300),
+        (23, 2200, 2600),
+        (31, 2600, 3100),
+    ] {
+        for (empty, ms) in [(false, tactical), (true, empty_time)] {
+            let gun = WEAPONS[crate::armory::slot(id)];
+            let size = crate::armory::GUNS[id].mag;
+            let mut g = start_reload(id, empty);
+            let r = &mut g.raid;
+            let i = gun.index();
+            let before = r.ammo[i];
+            assert_eq!(r.round_counts(gun), (if empty { 0 } else { size - 1 }, 7));
+            for tick in 1..=ms / 10 {
+                r.step_sortie(
+                    0.01,
+                    Input {
+                        fire: true,
+                        reload: true,
+                        ..Default::default()
+                    },
+                    100,
+                );
+                if tick * 10 < ms {
+                    assert_eq!(r.ammo[i], before, "early fire {id}, {tick}");
+                    assert!(r.magazine.reloading());
+                } else {
+                    assert_eq!(r.ammo[i], before - 1, "missed frame {id}, {tick}");
+                    assert!(!r.magazine.reloading());
+                    assert_eq!(r.round_counts(gun).0, size.min(before) - 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reload_cancel_retains_original_magazine_at_every_contact() {
+    for id in [12, 23, 24, 31] {
+        for empty in [false, true] {
+            let mut g = start_reload(id, empty);
+            let r = &mut g.raid;
+            let k = r.equipped_firearm.unwrap();
+            let slot = crate::armory::slot(id);
+            let m = r.reload_motion().unwrap();
+            let ammo = r.round_counts(k);
+            r.unlocked[WEAPONS[1 - slot].index()] = false;
+            for at in [
+                m.eject,
+                m.out,
+                m.enter,
+                m.seat,
+                m.chamber.unwrap_or(m.close),
+                m.grip,
+            ] {
+                r.magazine.advance(Some(k), r.ammo[k.index()], at, false);
+                r.select_sortie_weapon(Some(slot), false);
+                r.select_sortie_weapon(Some(1 - slot), false);
+                assert_eq!(r.reload_motion().unwrap().elapsed, at);
+                r.select_sortie_weapon(Some(2), false);
+                assert_eq!(r.take_reload_sounds().count(), 0);
+                assert!(r.reload_motion().is_none());
+                assert_eq!(r.round_counts(k), ammo);
+                r.select_sortie_weapon(Some(slot), false);
+                r.magazine.advance(Some(k), r.ammo[k.index()], 0., !empty);
+                assert!(!r.reload_motion().unwrap().casing);
+            }
+        }
+    }
+}
+
+#[test]
+fn reload_frame_skips_and_repeated_inputs_never_duplicate_a_sound() {
+    for (id, part, full) in [
+        (12, 1500, 1900),
+        (24, 1900, 2300),
+        (23, 2200, 2600),
+        (31, 2600, 3100),
+    ] {
+        for (empty, ms) in [(false, part), (true, full)] {
+            for hz in [15, 24, 30, 60, 120, 144, 0] {
+                let mut g = start_reload(id, empty);
+                let r = &mut g.raid;
+                let k = r.equipped_firearm.unwrap();
+                let expected = r.reload_motion().unwrap().events().collect::<Vec<_>>();
+                let frames = if hz == 0 { 1 } else { (hz * ms + 999) / 1000 };
+                let dt = if hz == 0 { 3.5 } else { 1. / hz as f32 };
+                let mut emitted = Vec::new();
+                for frame in 1..=frames {
+                    let ready = r.magazine.advance(Some(k), r.ammo[k.index()], dt, true);
+                    assert_eq!(ready, frame == frames, "{id} {ms}ms {hz}Hz frame {frame}");
+                    for (who, cue, late) in r.take_reload_sounds() {
+                        assert_eq!(who, id);
+                        let (at, expected_cue) = expected[emitted.len()];
+                        assert_eq!(cue, expected_cue);
+                        assert!(late >= 0. && late <= dt + 1e-5);
+                        assert!((frame as f32 * dt - late - at).abs() < 1e-5);
+                        emitted.push(cue);
+                    }
+                    assert_eq!(r.take_reload_sounds().count(), 0);
+                }
+                assert_eq!(emitted.len(), expected.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn pickup_preserves_rounds_and_does_not_change_reload_midway() {
+    let mut g = start_reload(31, true);
+    let r = &mut g.raid;
+    let [main, awp] = WEAPONS;
+    r.ammo[main.index()] = 2;
+    r.player_h = floor(r.player);
+    let run = r.sortie.as_mut().unwrap();
+    run.loot = vec![Loot {
+        pos: r.player,
+        kind: Kind::Supply,
+    }];
+    r.collect_sortie();
+    assert_eq!(r.round_counts(main), (2, 60));
+    assert_eq!(r.round_counts(awp), (0, 13));
+    assert!(r.reload_motion().unwrap().casing);
+    assert!(r.magazine.advance(Some(awp), 13, 3.1, false));
+    assert_eq!(r.round_counts(awp), (5, 8));
+}
+
+#[test]
+fn reload_last_awp_shot_plays_one_complete_bolt_and_case_only() {
+    use crate::music::GunCue::*;
+    let mut g = start_reload(31, true);
+    let r = &mut g.raid;
+    for _ in 0..31 {
+        r.step_sortie(
+            0.1,
+            Input {
+                reload: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(r.take_bolt_sound(), 0);
+    }
+    assert_eq!(
+        r.take_reload_sounds()
+            .map(|(_, cue, _)| cue)
+            .collect::<Vec<_>>(),
+        [
+            Reach, BoltOpen, Eject, Casing, Stow, Retrieve, Insert, Touch, BoltClose, Settle
+        ]
+    );
+    assert_eq!(r.round_counts(WEAPONS[1]), (5, 2));
+    assert!(!r.magazine.reloading() && !r.cycling_bolt());
+}
+
+#[test]
+fn reload_late_awp_supplies_do_not_spawn_a_second_case() {
+    use crate::music::GunCue::Casing;
+    for late in [false, true] {
+        let mut g = round();
+        let r = &mut g.raid;
+        let awp = WEAPONS[1];
+        r.equipped_firearm = Some(awp);
+        r.ammo[awp.index()] = 1;
+        r.step_sortie(
+            0.01,
+            Input {
+                fire: true,
+                ..Default::default()
+            },
+            100,
+        );
+        assert!(r.cycling_bolt() && !r.magazine.reloading());
+        r.step_sortie(0.6, Input::default(), 100);
+        assert_eq!(r.take_bolt_sound(), 3);
+        if late {
+            let run = r.sortie.as_mut().unwrap();
+            run.loot = vec![Loot {
+                pos: r.player,
+                kind: Kind::Supply,
+            }];
+            r.player_h = floor(r.player);
+            r.collect_sortie();
+        }
+        r.step_sortie(0.3, Input::default(), 100);
+        assert!(!r.cycling_bolt());
+        if late {
+            assert_eq!(r.round_counts(awp), (0, 6));
+            assert!(!r.reload_motion().unwrap().casing);
+            assert!(r.magazine.advance(Some(awp), 6, 3.1, false));
+            assert!(r.take_reload_sounds().all(|(_, cue, _)| cue != Casing));
+            assert_eq!(r.round_counts(awp), (5, 1));
+        } else {
+            assert_ne!(r.equipped_firearm, Some(awp));
+            assert!(!r.magazine.reloading());
+        }
+    }
+}
+
+#[test]
+fn reload_queued_awp_request_is_not_inherited_by_new_weapon() {
+    let mut g = round();
+    let r = &mut g.raid;
+    let [mp, awp] = WEAPONS;
+    r.magazine.spent(mp);
+    r.ammo[mp.index()] -= 1;
+    r.equipped_firearm = Some(awp);
+    r.step_sortie(
+        0.01,
+        Input {
+            fire: true,
+            ..Default::default()
+        },
+        100,
+    );
+    r.step_sortie(
+        0.8,
+        Input {
+            reload: true,
+            ..Default::default()
+        },
+        100,
+    );
+    r.step_sortie(
+        0.1,
+        Input {
+            reload: true,
+            cast: Some(0),
+            ..Default::default()
+        },
+        100,
+    );
+    assert_eq!(r.equipped_firearm, Some(mp));
+    assert!(!r.magazine.reloading());
+    assert_eq!(r.round_counts(mp), (39, 80));
+    assert_eq!(r.round_counts(awp), (4, 15));
+}
+
+#[test]
+fn reload_is_discarded_when_extraction_ends() {
+    let mut g = start_reload(23, false);
+    let r = &mut g.raid;
+    r.step_sortie(0.6, Input::default(), 100);
+    r.life = 0.;
+    r.step_sortie(0.1, Input::default(), 100);
+    assert!(r.finished());
+    assert_eq!(r.take_reload_sounds().count(), 0);
+    assert!(r.reload_motion().is_none());
+    assert_eq!(r.round_counts(WEAPONS[0]), (29, 7));
+}
 #[test]
 fn reload_and_switch_never_give_free_ammo() {
     let mut g = round();
@@ -302,9 +587,12 @@ fn reload_and_switch_never_give_free_ammo() {
         100,
     );
     assert!(r.magazine.reloading());
-    for _ in 0..10 {
+    for _ in 0..14 {
         r.step_sortie(0.1, Input::default(), 100);
     }
+    assert_eq!(r.magazine.counts(k, r.ammo[k.index()]), (39, 80));
+    assert!(r.magazine.reloading());
+    r.step_sortie(0.1, Input::default(), 100);
     assert_eq!(r.magazine.counts(k, r.ammo[k.index()]), (40, 79));
     r.step_sortie(
         0.01,
@@ -552,6 +840,39 @@ fn hall_opening_passes_aim_but_glazing_stops_a_swept_hit() {
 }
 
 #[test]
+fn north_door_pickup_uses_the_opening_and_respects_glass_stairs_and_floors() {
+    let mut g = round();
+    g.prepare_invasion_scene(&campus::world());
+    let r = &mut g.raid;
+    let at = |x, z| library::CENTER + pt(x, z);
+    let mut check = |player, pack, height, allowed| {
+        let run = r.sortie.as_mut().unwrap();
+        run.loot.clear();
+        run.drop_pack(pack, false);
+        r.player = player;
+        r.player_h = floor(player) + height;
+        r.collect_sortie();
+        assert_eq!(
+            r.sortie.as_ref().unwrap().loot.is_empty(),
+            allowed,
+            "{player:?} -> {pack:?}"
+        );
+    };
+    let outside = at(1., -35.35);
+    let inside = at(1., -34.53);
+    check(outside, inside, 0., true);
+    check(inside, outside, 0., true);
+    check(outside, outside, 5.1, false);
+    check(at(1., -37.6), outside, 0., false);
+    check(at(4., -35.2), at(4., -33.8), 0., false);
+    for side in [-1., 1.] {
+        check(at(side * 39.4, -61.7), at(side * 40.7, -61.7), 0., false);
+        check(at(side * 44., -61.7), at(side * 44., -59.8), 0., true);
+        check(at(side * 44., -47.), at(side * 44., -48.9), 0., true);
+    }
+}
+
+#[test]
 fn hall_encounter_is_once_per_round_and_loot_stays_on_its_floor() {
     let scene = campus::world();
     let mut g = round();
@@ -733,7 +1054,13 @@ fn scripted_arrival_is_safe_and_falling_in_defense_banks_rewards_once() {
     assert!(g.raid.dropping() && !g.raid.fall_impact(100.));
     assert_eq!(g.raid.life, 100.);
     g.step_insertion(0., &campus::world(), true);
-    g.raid.sortie.as_mut().unwrap().value = 500;
+    // The earnings counter is cumulative. Only a real pickup also credits
+    // the shared wallet from which defenses are purchased.
+    let at = g.raid.player;
+    g.raid.sortie.as_mut().unwrap().drop_pack(at, false);
+    g.raid.collect_sortie();
+    assert_eq!(g.raid.sortie.as_ref().unwrap().value, 500);
+    assert_eq!(g.raid.defense_wallet(), Some(1300));
     g.h += 12.;
     for _ in 0..90 {
         g.foot_step(1. / 60., false, false);
