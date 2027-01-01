@@ -213,6 +213,9 @@ impl Game {
         if std::env::args().any(|a| a == "--student") {
             return self.student_photo(idx, scene);
         }
+        if std::env::args().any(|a| a == "--roof-reel") {
+            return self.roof_photo(idx, scene);
+        }
         if std::env::args().any(|a| a == "--defense") {
             return self.defense_photo(idx, scene, None);
         }
@@ -725,6 +728,7 @@ impl Raid {
         }
         if let Some(defense) = &run.defense {
             defense.draw(s, self.time, &self.mini_frogs, self.player);
+            self.roof_glow(s);
             return;
         }
         let col = if self.exit_ready() {

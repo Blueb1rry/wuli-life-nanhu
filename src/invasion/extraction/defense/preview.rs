@@ -4,6 +4,40 @@
 use super::*;
 
 impl Game {
+    // --extraction --roof-reel. Cut out the quiet part of the 30 s
+    // recovery and move to a wider lens for the three-second landing.
+    pub(in crate::invasion::extraction) fn roof_photo(
+        &mut self,
+        frame: usize,
+        scene: &Scene,
+    ) -> Camera3D {
+        let finale = frame >= 192;
+        let mut cam = self.defense_photo(if finale { 22 } else { 24 }, scene, None);
+        let r = &mut self.raid;
+        let d = r.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+        let elapsed = frame as f32 / 30.;
+        r.time = elapsed;
+        if finale {
+            r.player = pt(11., -175.);
+            let t = elapsed - 6.4;
+            d.roof.leap = (3. - t).max(0.);
+            d.roof.landed = if t > 3. { 4.15 - t } else { 0. };
+            cam.position = vec3(11., 5., -184.);
+            cam.target = vec3(0., 18., -261.);
+            cam.fovy = 0.79;
+        } else {
+            d.roof.out = match frame {
+                0..15 | 180.. => 0.,
+                15..60 => 30.5 - elapsed,
+                _ => (6. - elapsed).max(0.),
+            };
+            cam.position = vec3(0., 1.72, -205.);
+            cam.target = vec3(0., 31.5, -282.);
+            cam.fovy = 0.22;
+        }
+        cam
+    }
+
     pub(in crate::invasion::extraction) fn defense_photo(
         &mut self,
         idx: usize,
@@ -36,6 +70,7 @@ impl Game {
             20 => (pt(-21., -117.), -0.05, 0.07),
             22 | 23 => (pt(0., -213.), 0., -0.09),
             24 => (pt(0., -198.), 0., -0.22),
+            28..=33 => (pt(25., -133.), 0., if idx == 29 { -0.31 } else { -0.084 }),
             25 | 26 => (pt(21., -121.), 0., 0.045),
             21 => (
                 center + pt(-library::NORTH_STAIR_X, library::NORTH_LANDING_Z),
@@ -61,7 +96,19 @@ impl Game {
             r.mini_frogs.retain(|f| hall::inside(f.pos));
             d.visited = true;
         }
-        if (22..=26).contains(&idx) {
+        if (28..=33).contains(&idx) {
+            r.mini_frogs.clear();
+            d.visited = true;
+            d.wave = [4, 4, 16, 16, 17, 18][idx - 28];
+            d.launch();
+            d.towers.push(Tower::new(1, p - pt(0., 4.), 0.));
+            d.towers.push(Tower::new(5, p - pt(2., 4.), 0.));
+            let seconds = [4.25, 7.07, 5.65, 6.85, 7.3, 6.25][idx - 28];
+            for _ in 0..(seconds * 60.) as usize {
+                r.advance_defense(1. / 60., None, 80);
+                r.time += 1. / 60.;
+            }
+        } else if (22..=26).contains(&idx) {
             r.mini_frogs.clear();
             d.visited = true;
             d.wave = match idx {

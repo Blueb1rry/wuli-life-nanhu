@@ -96,6 +96,7 @@ pub(super) struct Hop {
     arms: [Quat; 2],
     step: f32,
     skin: Vec3,
+    pub(super) fury: bool,
     flash: f32,
 }
 
@@ -113,6 +114,7 @@ impl Hop {
                     * Quat::from_rotation_y(-side * (0.14 + 0.21 * s * c))
             }),
             step: s * 0.105,
+            fury: false,
             skin: if mf.elite {
                 vec3(1.0, 0.84, 0.65)
             } else {
@@ -120,6 +122,14 @@ impl Hop {
             },
             flash: (mf.hit_flash * 4.5 + 0.13 * (1. - mf.hp / mf.max_hp.max(1.))).clamp(0., 0.72),
         }
+    }
+    // Rotate about the belly for the aerial somersault and the landing flop.
+    // Mesh, GPU uniforms and hit volumes must all use this same transform.
+    pub(super) fn tumble(&mut self, angle: f32) {
+        let pivot = Vec3::Y * self.size.y;
+        self.rot *= Quat::from_rotation_x(angle);
+        self.origin += pivot - self.rot * pivot;
+        self.origin.y -= self.size.y * 0.29 * angle.sin().powi(2);
     }
     fn point(&self, p: Vec3) -> Vec3 {
         self.origin + self.rot * (self.size * p)
@@ -137,7 +147,9 @@ impl Hop {
         } else if v.foot > 0. {
             p.z += p.x.signum() * self.step * v.foot;
         }
-        let color = if material == 2 {
+        let color = if material == 1 && self.fury {
+            vec3(1., 0.035, 0.015)
+        } else if material == 2 {
             v.rgb * self.skin
         } else {
             v.rgb
@@ -171,9 +183,9 @@ impl Hop {
     }
 }
 
-impl MiniFrog {
-    pub(crate) fn shadow(&self, scene: &mut Scene) {
-        let pose = Hop::new(self);
+impl Raid {
+    pub(crate) fn mini_shadow(&self, f: &MiniFrog, scene: &mut Scene) {
+        let pose = self.mini_pose(f);
         for ball in pose.spheres() {
             scene.ball(pose.point(ball.truncate()), pose.size * ball.w, 0xffffff);
         }

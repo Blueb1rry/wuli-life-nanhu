@@ -68,6 +68,13 @@ impl Default for Plan {
     }
 }
 impl Plan {
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.armed = false;
+        self.moving = false;
+        self.grab = None;
+        self.ghost = None;
+    }
     pub(super) fn message(&mut self, msg: &'static str) {
         self.notice = msg;
         self.timer = 1.8;
@@ -77,12 +84,8 @@ impl Plan {
         self.returning = false;
         self.confirm = false;
         self.confirm_counter = false;
-        self.selected = None;
-        self.armed = false;
-        self.moving = false;
-        self.grab = None;
+        self.clear_selection();
         self.pan = None;
-        self.ghost = None;
         self.timer = 0.;
         self.dragging = false;
         let mut pool: Vec<_> = (0..9)
@@ -371,6 +374,7 @@ pub(super) enum Action {
     Rotate,
     Move,
     Sell,
+    Repair,
     Upgrade,
     Focus(usize),
     Zoom(bool),
@@ -663,19 +667,20 @@ impl Defense {
                     self.plan.timer = 0.;
                 }
             }
-            Deselect => {
-                self.plan.moving = false;
-                self.plan.armed = false;
-                self.plan.selected = None;
-            }
+            Deselect => self.plan.clear_selection(),
             Rotate | Quick(_) => unreachable!("placement needs scene collision data"),
+            Repair => self.repair_works(),
             Sell => {
                 if let Some(i) = i {
                     let b = self.towers.remove(i);
-                    self.cash = self.cash.saturating_add(COST[b.kind] * b.level as u32);
-                    self.plan.selected = None;
-                    self.plan.moving = false;
-                    self.plan.message("已全额回收");
+                    self.cash = self.cash.saturating_add(b.refund());
+                    self.sunk = self.sunk.saturating_add(u64::from(b.repair_cost()));
+                    self.plan.clear_selection();
+                    self.plan.message(if b.wear > 0. {
+                        "回收已扣维修费"
+                    } else {
+                        "已全额回收"
+                    });
                 }
             }
             Upgrade => {
