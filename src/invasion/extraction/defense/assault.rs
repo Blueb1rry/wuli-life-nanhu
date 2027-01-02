@@ -1,6 +1,8 @@
 //! Reinforcements come in packets. A lane and a lateral route slot belong
 //! to a particular frog for its entire life, even after a swap_remove.
 use super::*;
+mod detour;
+pub(super) use detour::Detour;
 
 const PACKET: usize = 8;
 const LIVE_LIMIT: usize = SORTIE_CAP;
@@ -20,7 +22,9 @@ pub(super) fn vault_height(towers: &[Tower], p: Vec2) -> f32 {
     let mut ceiling = f32::INFINITY;
     let mut canopy = 0.0f32;
     for tower in towers {
-        if tower.p.distance_squared(p) > (tower.contact_radius() + radius + RUN_UP).powi(2) {
+        if tower.lift > 0.
+            || tower.p.distance_squared(p) > (tower.contact_radius() + radius + RUN_UP).powi(2)
+        {
             continue;
         }
         let ground = floor(p);
@@ -74,21 +78,23 @@ pub(super) fn vault_height(towers: &[Tower], p: Vec2) -> f32 {
 
 // Use actual 3D cover, including gaps and the player's current crouch height.
 // Once a sniper locks, both the locked shot and the victim must be exposed.
-fn behind_tower(
-    towers: &[Tower],
-    f: &MiniFrog,
-    r: &Runner,
-    player: Vec2,
-    feet: f32,
-    eye: f32,
-) -> bool {
-    let from = f.center() + Vec3::Y * if r.ranged { 0.24 } else { 0. };
-    let target = |p| xyz(p, feet + (eye - feet) * 0.63);
-    let locked = r.ranged && r.windup > 0. && r.windup <= LOCK && r.aim != player;
-    towers.iter().any(|tower| {
-        tower.ray_hit(from, target(player)).is_some()
-            || (locked && tower.ray_hit(from, target(r.aim)).is_some())
-    })
+fn muzzle(f: &MiniFrog, r: &Runner, commander: bool) -> Vec3 {
+    if !r.ranged {
+        f.center()
+    } else if r.troop == Troop::Boss {
+        f.origin() + Vec3::Y * 5.
+    } else if commander && r.perch == 0. {
+        f.origin() + Vec3::Y * 1.32
+    } else {
+        f.center() + Vec3::Y * 0.24
+    }
+}
+
+fn blocked_shot(field: &field::Field, towers: &[Tower], from: Vec3, target: Vec3) -> bool {
+    field.ray_hit(from, target).is_some()
+        || towers
+            .iter()
+            .any(|tower| tower.ray_hit(from, target).is_some())
 }
 
 fn rank(wave: u32, i: usize) -> Troop {
@@ -322,16 +328,29 @@ impl Defense {
     ) {
         let indoor = hall::inside(player);
         let grid = if indoor { inside } else { outside };
+        let mut hunting = self.runners.iter().filter(|r| r.detour.hunting()).count();
         for r in &mut self.runners {
             let Some(f) = actors.iter().find(|f| f.id == r.id) else {
                 r.windup = 0.;
                 r.capture = 0.;
                 continue;
             };
+            if self.wave > 1 && r.detour.ready() && !r.airborne_cart() {
+                let quota = if self.relaxed { 1 } else { 3 };
+                if r.divert(
+                    f,
+                    (hunting < quota && !indoor).then_some(player),
+                    outside,
+                    &self.field,
+                    &self.towers,
+                ) {
+                    hunting += 1;
+                }
+            }
             let range = if r.ranged { SIGHT } else { 3. };
             r.blocked = f.pos.distance_squared(player) > range * range
                 || hall::inside(f.pos) != indoor
-                || grid.is_some_and(|g| !g.line(f.pos, player, 0.04));
+                || grid.is_some_and(|g| !g.sight(f.pos, player));
         }
     }
 
@@ -345,9 +364,11 @@ impl Defense {
         feet: f32,
         eye: f32,
     ) -> f32 {
-        let mut attacking = [false; 2];
+        // Keep the original single warning per class in the relaxed preset.
+        let limits = if self.relaxed { [1, 1] } else { [3, 2] };
+        let mut attacking = [0_usize; 2];
         for r in &self.runners {
-            attacking[usize::from(r.ranged)] |= r.windup > 0.;
+            attacking[usize::from(r.ranged)] += usize::from(r.windup > 0.);
         }
         let mut damage: f32 = 0.;
         for f in actors {
@@ -355,7 +376,13 @@ impl Defense {
                 continue;
             };
             r.recover = (r.recover - dt).max(0.);
-            if r.crew.busy() || r.recoil > 0. || r.delay > 0. || f.hp <= 0. {
+            if r.crew.busy()
+                || r.airborne_cart()
+                || r.detour.lured()
+                || r.recoil > 0.
+                || r.delay > 0.
+                || f.hp <= 0.
+            {
                 r.windup = 0.;
                 r.recover = 0.;
                 continue;
@@ -364,13 +391,15 @@ impl Defense {
                 if !r.ranged {
                     // The bounce decays after contact; the damage window is closed.
                     let fall = (r.recover / RECOVERY).powi(2);
-                    f.y = vault_height(&self.towers, f.pos) + 0.46 * fall;
+                    f.y = r.walking_lift(&self.towers, f.pos) + 0.46 * fall;
                     f.hop_phase = PI * 0.5 * fall;
                 }
                 continue;
             }
+            let from = muzzle(f, r, self.wave == 1);
+            let target = xyz(player, feet + (eye - feet) * 0.63);
             let reachable = if r.ranged {
-                (feet - floor(f.pos)).abs() < 2.5
+                from.distance_squared(target) <= SIGHT * SIGHT
             } else {
                 player_overlaps_height(feet, eye, f.vertical_span())
             };
@@ -382,18 +411,20 @@ impl Defense {
                 _ => 1.85,
             };
             let busy = &mut attacking[usize::from(r.ranged)];
-            let blocked = r.blocked || behind_tower(&self.towers, f, r, player, feet, eye);
+            let locked = r.ranged && r.windup > 0. && r.windup <= LOCK;
+            let blocked = r.blocked
+                || !reachable
+                || f.pos.distance_squared(player) > radius * radius
+                || blocked_shot(&self.field, &self.towers, from, target)
+                || (locked && blocked_shot(&self.field, &self.towers, from, xyz(r.aim, r.aim_y)));
             if r.windup <= 0. {
-                if *busy
-                    || f.attack_cd > 0.
-                    || blocked
-                    || !reachable
-                    || f.pos.distance_squared(player) > radius * radius
-                {
+                if *busy >= limits[usize::from(r.ranged)] || f.attack_cd > 0. || blocked {
                     continue;
                 }
-                *busy = true;
+                *busy += 1;
                 r.aim = player;
+                r.aim_y = target.y;
+                r.aim_floor = feet;
                 r.windup = r.windup_time();
             } else if blocked {
                 r.windup = 0.;
@@ -403,12 +434,14 @@ impl Defense {
                 // Freeze the reticle before impact. A late sidestep works.
                 if r.ranged && r.windup > LOCK {
                     r.aim = player;
+                    r.aim_y = target.y;
+                    r.aim_floor = feet;
                 }
                 r.windup = (r.windup - dt).max(0.);
             }
             turn(f, r.aim - f.pos, dt);
             f.hop_phase = PI * 0.5 * (r.windup / r.windup_time());
-            let lift = vault_height(&self.towers, f.pos);
+            let lift = r.perch.max(r.walking_lift(&self.towers, f.pos));
             f.y = lift + 0.08 * f.hop_phase.sin();
             if !r.ranged && r.windup < 0.18 {
                 // Start the hop *before* testing the hit, without moving
@@ -431,10 +464,10 @@ impl Defense {
             if reachable
                 && player.distance_squared(r.aim) <= spread * spread
                 && f.pos.distance_squared(player) <= radius * radius
-                && !behind_tower(&self.towers, f, r, player, feet, eye)
+                && (!r.ranged || (feet..=eye + 0.18).contains(&r.aim_y))
             {
                 // If two telegraphs coincide, only the stronger one counts.
-                damage = damage.max(power);
+                damage = damage.max(power * r.outgoing());
             }
         }
         damage
@@ -453,6 +486,7 @@ impl Defense {
         // visible immunity window. Slow fields still work during it.
         let fury = self.roof.fury();
         for r in &mut self.runners {
+            r.detour.tick(dt);
             if fury && r.troop == Troop::Heavy {
                 // Keep the ordinary blue resistance ring and preserve any
                 // longer immunity already earned by repeated interrupts.
@@ -485,15 +519,20 @@ impl Defense {
         }
         let damage = self.garrison_fire(dt, actors, player, feet, eye);
         self.choose_routes(actors);
+        self.pick_trails(actors, dt);
         self.command_step(dt, actors);
         let positions = &positions[..actors.len()];
         // Resolve support only after everyone has moved. Multiple nearby
         // medics can pulse, but a given ally can receive only one heal per tick.
         let mut pulses = [None; ACTOR_CAP];
+        let mut breaches = [None; ACTOR_CAP];
         for (i, f) in actors.iter_mut().enumerate() {
             let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) else {
                 continue;
             };
+            if r.airborne_cart() {
+                continue;
+            }
             let speed = if f.pos.y < -166. {
                 13.5
             } else {
@@ -535,9 +574,16 @@ impl Defense {
                 } else {
                     speed * pace * dt
                 };
+                if r.detour.travel(f, distance, dt) {
+                    r.capture = 0.;
+                    continue;
+                }
+                let mut center = None;
+                let distance = r.passage(&self.towers, old, distance, dt, &mut center);
+                breaches[i] = center.map(|p| (p, r.outgoing()));
                 if distance != 0. {
-                    let mut step = r.step;
-                    approach::advance(&mut f.pos, r.lane, r.slot, &mut step, distance);
+                    let (step, cursor) = (r.step, r.trail.cursor);
+                    r.follow(&mut f.pos, distance);
                     let delta = f.pos - old;
                     // Brake behind a slower runner without stepping sideways
                     // off the side stairs or through a glass panel.
@@ -546,20 +592,20 @@ impl Defense {
                     let blocked = distance > 0.
                         && positions.iter().any(|(p, segment, id)| {
                             let offset = *p - old;
-                            (*segment > r.step || (*segment == r.step && *id < f.id))
+                            (*segment > step || (*segment == step && *id < f.id))
                                 && offset.dot(delta) > 0.
                                 && p.distance_squared(f.pos) < 1.25 * 1.25
                         });
                     if blocked {
                         f.pos = old;
+                        (r.step, r.trail.cursor) = (step, cursor);
                     } else {
-                        r.step = step;
                         turn(f, delta * distance.signum(), dt);
                     }
                 }
                 let moving = f.pos != old;
                 f.hop_phase += dt * if moving { 8.3 * pace } else { 3.2 };
-                f.y = vault_height(&self.towers, f.pos)
+                f.y = r.walking_lift(&self.towers, f.pos)
                     + f.hop_phase.sin().abs() * if moving { 0.46 } else { 0.12 };
             }
             if self.roof.landed > 0.47 && r.troop != Troop::Boss && r.delay > 0. {
@@ -581,11 +627,16 @@ impl Defense {
                     r.capture = 0.;
                     // Repairs must not turn a breached wave back into a flawless one.
                     self.breached = true;
-                    self.hp = (self.hp - breach).max(0.);
+                    self.hp = (self.hp - breach * r.outgoing()).max(0.);
                 }
             } else {
                 r.capture = 0.;
             }
+        }
+        for (center, factor) in breaches.into_iter().flatten() {
+            self.damage_if(38. * factor, |b| {
+                b.lift == 0. && b.p.distance_squared(center) < 0.12
+            });
         }
         for f in actors {
             if f.hp > 0.
@@ -655,7 +706,10 @@ fn gleam(s: &mut Scene, p: Vec3, right: Vec3, size: f32, tint: u32) {
 impl Defense {
     pub(super) fn warning(&self, s: &mut Scene, actors: &[MiniFrog], player: Vec2, t: f32) {
         for r in &self.runners {
-            if r.windup <= 0.
+            let pollen = r.outgoing() < 1.;
+            if !pollen
+                && !r.detour.lured()
+                && r.windup <= 0.
                 && r.capture <= 0.
                 && r.recover <= 0.
                 && r.troop != Troop::Boss
@@ -666,10 +720,35 @@ impl Defense {
             let Some(f) = actors.iter().find(|a| a.id == r.id) else {
                 continue;
             };
-            let base = floor(f.pos) + vault_height(&self.towers, f.pos);
+            let base = floor(f.pos) + r.perch.max(r.walking_lift(&self.towers, f.pos));
             let foot = xyz(f.pos, base + 0.07);
             let forward = (player - f.pos).normalize_or(Vec2::Y);
             let right = xyz(forward.perp(), 0.);
+            if pollen {
+                // Pale drifting grains linger until the last weakening effect ends.
+                for i in 0..3 {
+                    let u = (t * 0.76 + i as f32 / 3. + (r.id % 7) as f32 * 0.14).fract();
+                    let side = (u * TAU).cos() * 0.78;
+                    let point = f.origin() + right * side + Vec3::Y * (0.37 + u * f.height());
+                    gleam(s, point, right, 0.105 * (u * PI).sin(), 0xffefab);
+                }
+            }
+            if r.detour.lured() {
+                let note = f.origin() + Vec3::Y * (f.height() + 0.23 + 0.08 * (t * 9.).sin());
+                for (p, x, y) in [
+                    (note, 0.08, 0.055),
+                    (note + right * 0.06 + Vec3::Y * 0.12, 0.018, 0.12),
+                    (note + right * 0.12 + Vec3::Y * 0.22, 0.075, 0.026),
+                ] {
+                    let a = right * x;
+                    let b = Vec3::Y * y;
+                    s.quad(
+                        [p - a - b, p + a - b, p + a + b, p - a + b],
+                        c(0xff6498),
+                        32.,
+                    );
+                }
+            }
             if r.resolve < 0. {
                 band(s, foot, 0.74, -r.resolve * 0.25, -t * 4., 0xa8e7ff);
             }
@@ -712,7 +791,7 @@ impl Defense {
             if r.windup <= 0. && r.recover <= 0. {
                 continue;
             }
-            let at = xyz(r.aim, floor(r.aim));
+            let at = xyz(r.aim, r.aim_floor);
             if r.ranged {
                 // Gold while tracking, red once the shot can be sidestepped.
                 let flash = r.recover > 0.36;
@@ -726,16 +805,10 @@ impl Defense {
                 } else {
                     0xff3038
                 };
-                let src = if self.counter && r.troop == Troop::Boss {
-                    xyz(f.pos, floor(f.pos) + 5.)
-                } else if self.wave == 1 {
-                    xyz(f.pos, floor(f.pos) + 1.32)
-                } else {
-                    f.center() + Vec3::Y * 0.24
-                } + xyz(forward, 0.) * 0.47;
+                let src = muzzle(f, r, self.wave == 1) + xyz(forward, 0.) * 0.47;
                 let size = 0.16 + 0.12 * (1. - r.windup / GLINT) + 0.05 * (t * 29.).sin();
                 gleam(s, src, right, size, tint);
-                let end = at + Vec3::Y * 1.03;
+                let end = xyz(r.aim, r.aim_y);
                 for axis in [right, Vec3::Y] {
                     let w = axis * if flash { 0.055 } else { 0.014 };
                     s.quad([src - w, src + w, end + w, end - w], c(tint), 32.);
@@ -785,9 +858,85 @@ mod tests {
         d.spawn(0., &mut actors, &mut next);
         d.runners[0].troop = role;
         d.runners[0].ranged = role == Troop::Sniper;
-        actors[0].pos = pt(0., -150.);
+        // An unobstructed lane for isolated windup tests. The centre line
+        // now has a physical barricade at z = -145 even without a grid.
+        actors[0].pos = pt(22., -150.);
         actors[0].attack_cd = 0.;
         (d, actors)
+    }
+
+    #[test]
+    fn a_scout_can_pursue_but_returns_to_its_lane_without_cutting_through_cover() {
+        let (mut d, mut actors) = single(Troop::Scout);
+        let start = actors[0].pos;
+        let player = start + Vec2::X * 6.;
+        d.towers.push(Tower::new(1, start.lerp(player, 0.5), 0.3));
+        d.check_lines(&actors, player, None, None);
+        assert!(!d.runners[0].detour.off_route());
+        d.towers.clear();
+        d.runners[0].detour.tick(0.3);
+        d.check_lines(&actors, player, None, None);
+        assert!(d.runners[0].detour.hunting());
+        d.march(0.1, &mut actors, player, 0., 1.64);
+        assert!(actors[0].pos.x > start.x + 0.4);
+        for _ in 0..50 {
+            d.march(0.1, &mut actors, Vec2::splat(500.), 0., 1.64);
+            if !d.runners[0].detour.off_route() {
+                break;
+            }
+        }
+        assert_eq!(actors[0].pos, start);
+        assert!(!d.runners[0].detour.ready());
+    }
+
+    #[test]
+    fn volley_limits_preserve_relaxed_and_use_the_strongest_telegraphed_hit() {
+        for relaxed in [false, true] {
+            let mut d = Defense::new();
+            d.relaxed = relaxed;
+            d.begin();
+            let mut actors = vec![];
+            d.spawn(40., &mut actors, &mut 1);
+            let player = pt(22., -149.);
+            for (i, (r, f)) in d.runners.iter_mut().zip(&mut actors).enumerate() {
+                r.troop = if i < 4 { Troop::Regular } else { Troop::Sniper };
+                r.ranged = i >= 4;
+                r.pollinate(2, 0.);
+                f.pos = player - Vec2::Y;
+                f.attack_cd = 0.;
+                f.elite = false;
+            }
+            assert_eq!(d.garrison_fire(0.1, &mut actors, player, 0., 1.64), 0.);
+            let mut counts = [0; 2];
+            for r in &d.runners {
+                if r.windup > 0. {
+                    counts[usize::from(r.ranged)] += 1;
+                }
+            }
+            assert_eq!(counts, if relaxed { [1, 1] } else { [3, 2] });
+            assert_eq!(
+                d.garrison_fire(1.5, &mut actors, player, 0., 1.64),
+                24. * 0.75
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_lures_a_rifleman_but_not_a_captain() {
+        for role in [Troop::Sniper, Troop::Boss] {
+            let (mut d, mut actors) = single(role);
+            let start = actors[0].pos;
+            d.towers.push(Tower::new(3, start + Vec2::X * 7., 0.));
+            let player = Vec2::splat(500.);
+            d.operate(0.1, &mut actors, player, &mut 100.);
+            d.check_lines(&actors, player, None, None);
+            assert_eq!(d.runners[0].detour.lured(), role == Troop::Sniper);
+            if role == Troop::Sniper {
+                d.march(0.1, &mut actors, player, 0., 1.64);
+                assert!(actors[0].pos.x > start.x);
+                assert_eq!(d.runners[0].windup, 0.);
+            }
+        }
     }
 
     #[test]
@@ -924,9 +1073,9 @@ mod tests {
     #[test]
     fn breaking_sight_cancels_a_live_sniper_lock() {
         let (mut d, mut actors) = single(Troop::Sniper);
-        let player = pt(0., -130.);
+        let player = actors[0].pos + Vec2::Y * 20.;
         let mut stage = Scene::default();
-        stage.wall(0., -145., 3., 1.);
+        stage.wall(player.x, -145., 3., 1.);
         let grid = mini_walls::Grid::from_walls(&stage.walls);
         d.garrison_fire(0.1, &mut actors, player, 0., 1.64);
         assert!(d.threat().0);

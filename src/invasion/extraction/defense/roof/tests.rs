@@ -80,7 +80,8 @@ fn mortar_chooses_the_stack_and_interception_prevents_all_damage() {
         assert_eq!(p, target);
         if intercept {
             let eye = xyz(r.player, r.player_eye_h);
-            fire(&mut r, eye, Roof::ball_pos(p, age));
+            let hit = defense(&mut r).roof.ball_pos(p, age);
+            fire(&mut r, eye, hit);
             assert!(defense(&mut r).roof.ball.is_none());
         }
         for _ in 0..20 {

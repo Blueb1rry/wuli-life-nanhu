@@ -293,9 +293,13 @@ fn gate(s: &mut Scene, foot: Vec3, pulse: f32) {
     }
 }
 
+pub(super) fn book_at(start: Vec3, end: Vec3, u: f32) -> Vec3 {
+    start.lerp(end, u) + Vec3::Y * (3.4 * u * (1. - u))
+}
+
 pub(super) fn flying_book(s: &mut Scene, start: Vec3, target: Vec2, t: f32) {
     let end = xyz(target, floor(target) + 0.68);
-    let path = |u: f32| start.lerp(end, u) + Vec3::Y * (3.4 * u * (1. - u));
+    let path = |u: f32| book_at(start, end, u);
     let p = path(t);
     let spin = Quat::from_rotation_y(t * TAU) * Quat::from_rotation_z(0.29 + 0.42 * (PI * t).sin());
     let x = spin * Vec3::X * 0.205;

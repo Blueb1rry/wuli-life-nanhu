@@ -91,10 +91,23 @@ fn capture(index: usize) -> (Game, Armory) {
             .iter()
             .any(|f| defense(r).troop(f.id) == Troop::Sniper && hall::inside(f.pos))
     );
+    let posts = defense(r).field.snipers();
+    assert!((2..=3).contains(&posts.len()));
+    for p in &posts {
+        assert!(r.mini_frogs.iter().any(|f| f.origin().distance(*p) < 0.01
+            && defense(r).troop(f.id) == Troop::Sniper
+            && run(r).on_watchtower(f.id)));
+    }
+    let patrol: Vec<_> = r
+        .mini_frogs
+        .iter()
+        .filter(|f| !hall::inside(f.pos) && !run(r).on_watchtower(f.id))
+        .collect();
+    assert_eq!(patrol.len(), 5);
+    assert_eq!(defense(r).runners.iter().filter(|r| r.ambush).count(), 2);
     assert!(
-        r.mini_frogs
+        patrol
             .iter()
-            .filter(|f| !hall::inside(f.pos))
             .all(|f| defense(r).troop(f.id) == Troop::Regular && !f.elite)
     );
     r.life = 44.;
@@ -572,7 +585,7 @@ fn leader_is_animated_and_uses_the_visible_body_for_hit_tests() {
 }
 
 #[test]
-fn pollen_benefits_from_a_slow_field_built_after_it() {
+fn pollen_is_independent_of_slow_and_purchase_order() {
     for kinds in [[0, 4], [4, 0]] {
         let mut d = Defense::new();
         d.begin();
@@ -585,7 +598,8 @@ fn pollen_benefits_from_a_slow_field_built_after_it() {
         }
         let mut life = 100.;
         let hits = d.operate(0.1, &mut actors, Vec2::ZERO, &mut life);
-        assert_eq!(hits, vec![(actors[0].id, 18.)]);
+        assert_eq!(hits, vec![(actors[0].id, 6.)]);
+        assert_eq!(d.runners[0].outgoing(), 0.85);
     }
 }
 

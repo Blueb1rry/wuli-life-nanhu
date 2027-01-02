@@ -3,7 +3,7 @@ use super::*;
 impl Game {
     // Keep the preference independent of temporary cameras and scripted events.
     pub fn eye_view(&self) -> bool {
-        self.first_person
+        (self.first_person || self.raid.driving_cart())
             && !self.bird
             && !self.wildlife.watching
             && !self.event_active()
@@ -68,7 +68,9 @@ impl Game {
         let mut offset = Vec2::ZERO;
         let mut fovy = 1.17;
         let mut shake_scale = 1.0;
-        if self.firearms_mode()
+        let shuttle = self.raid.driving_cart();
+        if !shuttle
+            && self.firearms_mode()
             && (self.mode == PlayMode::Invasion || self.raid.has_equipped_firearm())
             && self.view_vehicle().is_none()
         {
@@ -77,7 +79,11 @@ impl Game {
             fovy = self.raid.view_fov(true);
             shake_scale = (1.0 - 0.88 * ads_k) * (1.0 - 0.72 * ir_k);
         }
-        if let Some(kind) = self.view_vehicle() {
+        if let Some(kind) = if shuttle {
+            Some(VehicleKind::Car)
+        } else {
+            self.view_vehicle()
+        } {
             let (eye, tilt, lift) = match kind {
                 VehicleKind::Car => (1.26, 0.045, wheel.lift),
                 VehicleKind::Scooter => (1.69, 0.20, wheel.rider_lift),
@@ -92,7 +98,11 @@ impl Game {
             fovy += seated * (0.055 + 0.085 * motion * traversal::ease(speed / 15.));
             if kind == VehicleKind::Car {
                 pitch -= wheel.pitch * 0.36 * motion;
-                if self.race.active {
+                if self.race.active || shuttle {
+                    if shuttle {
+                        height += 0.34;
+                        offset += forward * 1.36;
+                    }
                     // Driver seat left of the centreline, slightly lower eyes and
                     // a wider lens that opens up with speed.
                     offset += forward.perp() * (-0.36 * seated);
@@ -130,7 +140,7 @@ impl Game {
             + self.motion.fx.shake() * 0.32 * motion * shake_scale
             + shake;
         let (s, c) = pitch.clamp(-1.36, 1.4).sin_cos();
-        let look = if self.race.active {
+        let look = if self.race.active || shuttle {
             self.yaw + self.race.chassis.slide * 0.22 * motion
         } else {
             self.yaw

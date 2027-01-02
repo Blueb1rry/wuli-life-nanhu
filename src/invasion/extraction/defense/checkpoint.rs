@@ -18,6 +18,8 @@ struct SavedTower {
     level: u8,
     #[serde(default, skip_serializing_if = "untouched")]
     wear: f32,
+    #[serde(default, skip_serializing_if = "untouched")]
+    lift: f32,
 }
 
 fn untouched(wear: &f32) -> bool {
@@ -48,6 +50,8 @@ struct Checkpoint {
     roof_out: f32,
     #[serde(default, skip_serializing_if = "untouched")]
     roof_stagger: f32,
+    #[serde(default)]
+    field: field::Field,
     towers: Vec<SavedTower>,
     bonuses: [u8; 9],
     surge: Option<usize>,
@@ -160,14 +164,27 @@ impl Checkpoint {
                 }
             }
         }
+        if !self.field.valid() {
+            return false;
+        }
         for t in &self.towers {
             if t.kind >= works::COST.len()
                 || !(1..=3 + self.bonuses[8]).contains(&t.level)
                 || !(0. ..Tower::capacity(t.level)).contains(&t.wear)
                 || !t.yaw.is_finite()
+                || !t.lift.is_finite()
+                || t.lift < 0.
                 || !in_world(t.pos)
             {
                 return false;
+            }
+            if t.lift > 0. {
+                let mut b = Tower::new(t.kind, t.pos.into(), t.yaw);
+                b.lift = t.lift;
+                b.level = t.level;
+                if !b.supported(&self.field) {
+                    return false;
+                }
             }
         }
         // Each wave offers one card. Spent grant cards count even though
@@ -229,6 +246,7 @@ impl Game {
             sunk: d.sunk,
             roof_out: d.roof.out,
             roof_stagger: d.roof.stagger,
+            field: d.field.clone(),
             towers: d
                 .towers
                 .iter()
@@ -238,6 +256,7 @@ impl Game {
                     yaw: t.yaw,
                     level: t.level,
                     wear: t.wear,
+                    lift: t.lift,
                 })
                 .collect(),
             bonuses: d.bonuses,
@@ -353,6 +372,7 @@ impl Game {
         d.sunk = save.sunk;
         d.roof.out = save.roof_out;
         d.roof.stagger = save.roof_stagger;
+        d.field = save.field;
         d.bonuses = save.bonuses;
         d.surge = save.surge;
         d.extra = save.extra;
@@ -363,6 +383,7 @@ impl Game {
                 let mut tower = Tower::new(t.kind, t.pos.into(), t.yaw);
                 tower.level = t.level;
                 tower.wear = t.wear;
+                tower.lift = t.lift;
                 tower
             })
             .collect();
@@ -642,6 +663,36 @@ mod tests {
     }
 
     #[test]
+    fn deck_height_and_removed_cover_persist_without_lifting_legacy_towers() {
+        let mut g = planning_game();
+        let d = plan(&mut g);
+        d.field = field::Field::layout(0);
+        let p = d.field.panels().next().unwrap().1.unwrap();
+        let top = d.field.support(p).unwrap();
+        d.place(1, p, 0.);
+        assert!(d.field.move_panel(1, None));
+        let raw = g.defense_snapshot().unwrap();
+        let mut next = Game::default();
+        assert!(next.resume_defense(&raw));
+        let d = plan(&mut next);
+        assert_eq!(d.towers[0].lift, top - floor(p));
+        assert_eq!(d.field.panels().nth(1), Some((1, None)));
+        let mut bad = Checkpoint::read(&raw).unwrap();
+        bad.towers[0].lift += 1.;
+        assert!(!bad.valid());
+        bad.towers[0].lift -= 1.;
+        assert!(bad.field.move_panel(0, None));
+        assert!(!bad.valid());
+        let mut old: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        old.as_object_mut().unwrap().remove("field");
+        old["towers"][0].as_object_mut().unwrap().remove("lift");
+        assert!(next.resume_defense(&old.to_string()));
+        let d = plan(&mut next);
+        assert_eq!(d.towers[0].lift, 0.);
+        assert!(d.field.panels().next().is_none());
+    }
+
+    #[test]
     fn tower_damage_survives_resume_without_replaying_repairs() {
         let mut g = planning_game();
         let d = plan(&mut g);
@@ -675,6 +726,34 @@ mod tests {
         d.command(plan::Action::Sell);
         assert_eq!((d.sunk, d.cash), (570, 1350));
         assert_eq!(d.net(2000), 1430);
+    }
+
+    #[test]
+    fn retired_facilities_resume_with_their_original_ids_and_refund_once() {
+        let mut g = planning_game();
+        let d = plan(&mut g);
+        d.plan.choices = None;
+        let ids = [6, 8, 10];
+        for k in ids {
+            d.towers.push(Tower::new(k, pt(-22., -130.), PI));
+        }
+        let raw = g.defense_snapshot().unwrap();
+        let mut next = Game::default();
+        assert!(next.resume_defense(&raw));
+        let d = plan(&mut next);
+        let mut cash = d.cash;
+        for k in ids {
+            assert_eq!(d.towers[0].kind, k);
+            d.plan.selected = Some(0);
+            d.plan.kind = k;
+            d.command(plan::Action::Sell);
+            d.command(plan::Action::Sell);
+            assert_ne!(d.plan.kind, k);
+            cash += works::COST[k];
+            assert_eq!(d.cash, cash);
+        }
+        let sold = next.defense_snapshot().unwrap();
+        assert!(Checkpoint::read(&sold).unwrap().towers.is_empty());
     }
 
     #[test]

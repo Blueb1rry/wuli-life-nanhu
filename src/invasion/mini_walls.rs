@@ -15,7 +15,9 @@ pub(super) fn radius(elite: bool) -> f32 {
     if elite { 0.62 } else { 0.48 }
 }
 
-pub(super) struct Grid(Vec<Vec<Block>>);
+// Only the prefix of each cell contains permanent campus walls. The
+// remaining ground obstacles have their own 3D shot and visibility tests.
+pub(super) struct Grid(Vec<Vec<Block>>, Vec<usize>);
 
 impl Grid {
     pub(super) fn bake(scene: &Scene, defending: bool) -> Self {
@@ -27,32 +29,68 @@ impl Grid {
                 solid.guard_wall(&mut barriers);
             }
         }
+        let permanent = barriers.walls.len();
         if defending {
             for solid in extraction::barricades() {
                 solid.guard_wall(&mut barriers);
             }
         }
-        Self::from_walls(&barriers.walls)
+        Self::partition(&barriers.walls, PADDING, permanent)
     }
 
     pub(super) fn from_walls(walls: &[Block]) -> Self {
         Self::padded(walls, PADDING)
     }
     pub(super) fn padded(walls: &[Block], padding: f32) -> Self {
+        Self::partition(walls, padding, walls.len())
+    }
+    fn partition(walls: &[Block], padding: f32, permanent: usize) -> Self {
         let mut cells = vec![Vec::new(); COLS * ROWS];
-        for &b in walls {
+        let mut counts = vec![0; COLS * ROWS];
+        for (index, &b) in walls.iter().enumerate() {
             let extent = b.r + Vec2::splat(padding);
             let (x0, y0) = tile(b.p - extent);
             let (x1, y1) = tile(b.p + extent);
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     cells[y * COLS + x].push(b);
+                    counts[y * COLS + x] += usize::from(index < permanent);
                 }
             }
         }
-        Self(cells)
+        Self(cells, counts)
     }
 
+    // First-wave pursuit sees the live layout. Only touch affected tiles,
+    // restoring the campus grid before the same frame's shots and building UI.
+    pub(super) fn push_cover(&mut self, walls: &[Block], appended: &mut Vec<usize>) {
+        for &b in walls {
+            let extent = b.r + Vec2::splat(PADDING);
+            let (x0, y0) = tile(b.p - extent);
+            let (x1, y1) = tile(b.p + extent);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let index = y * COLS + x;
+                    self.0[index].push(b);
+                    appended.push(index);
+                }
+            }
+        }
+    }
+
+    pub(super) fn pop_cover(&mut self, appended: &mut Vec<usize>) {
+        for index in appended.drain(..) {
+            self.0[index].pop();
+        }
+    }
+
+    // Field obstacles are checked by their exact footprint for construction;
+    // keep the campus clearance without a second margin around the seven bins.
+    pub(super) fn campus_clear(&self, p: Vec2, radius: f32) -> bool {
+        let (x, y) = tile(p);
+        let k = y * COLS + x;
+        clear(&self.0[k][..self.1[k]], p, radius)
+    }
     pub(super) fn near(&self, p: Vec2) -> &[Block] {
         let (x, y) = tile(p);
         &self.0[y * COLS + x]
@@ -61,12 +99,25 @@ impl Grid {
     // Each midpoint owns at least radius + 2 metres of tile overlap.
     // Sampling would miss thin walls. Test the full segment within each tile.
     pub(super) fn line(&self, p: Vec2, q: Vec2, r: f32) -> bool {
+        self.segment(p, q, r, false)
+    }
+    pub(super) fn sight(&self, p: Vec2, q: Vec2) -> bool {
+        self.segment(p, q, 0.04, true)
+    }
+    fn segment(&self, p: Vec2, q: Vec2, r: f32, permanent: bool) -> bool {
         let n = ((q - p).abs().max_element() * 0.25).ceil().max(1.) as usize;
         let step = (q - p) / n as f32;
         let mut a = p;
         for i in 1..=n {
             let b = if i == n { q } else { p + step * (i as f32) };
-            if !clear_segment(self.near((a + b) * 0.5), a, b, r) {
+            let (x, y) = tile((a + b) * 0.5);
+            let k = y * COLS + x;
+            let walls = if permanent {
+                &self.0[k][..self.1[k]]
+            } else {
+                &self.0[k][..]
+            };
+            if !clear_segment(walls, a, b, r) {
                 return false;
             }
             a = b;

@@ -126,11 +126,36 @@ fn flank_hud(ui: &Hud<'_>, d: &Defense, actors: &[MiniFrog], alive: usize, width
             _ => format!("{side}  ·  {label}"),
         };
         let x = (ui.layout.w - width) * 0.5 + lane as f32 * (cell + 6.);
-        ui.tile(x, 75., cell, 31., 8., tint(NIGHT, 0.9));
-        if state >= Flank::Stairs {
-            ui.tile(x + 4., 82., 3., 17., 1.5, tint(color, 1.));
+        let danger = state >= Flank::Door;
+        ui.tile(
+            x,
+            75.,
+            cell,
+            33.,
+            5.,
+            tint(if danger { 0x5a222b } else { INK }, 0.94),
+        );
+        // The nearest threat advances along five segments toward the door.
+        let segment = (cell - 16.) / 5.;
+        for step in 0..5 {
+            let lit = step < state as usize;
+            let ink = if !lit {
+                0x435e72
+            } else if state == Flank::Incoming {
+                ICE
+            } else {
+                color
+            };
+            ui.tile(
+                x + 9. + step as f32 * segment,
+                102.,
+                segment - 2.,
+                3.,
+                1.,
+                c(ink),
+            );
         }
-        ui.center(&text, x + cell * 0.5, 96., 15., color, cell - 15.);
+        ui.center(&text, x + cell * 0.5, 95., 15., color, cell - 15.);
     }
 }
 
@@ -209,7 +234,7 @@ pub(super) fn panel_height(wave: u32) -> f32 {
     if wave > 1 { 101. } else { 75. }
 }
 
-pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
+pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense, cart_prompt: bool) {
     let l = ui.layout;
     let mid = l.w * 0.5;
     let hp = d.hp.clamp(0., 100.);
@@ -223,7 +248,8 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
     let alive = r.mini_frogs.iter().filter(|f| f.hp > 0.).count();
     let preparing = d.break_time > 0.;
     let wave = d.wave;
-    ui.surface(18., 18., 222., 84.);
+    panel(ui, 18., 18., 222., 84.);
+    ui.tile(31., 59., 194., 1., 0., tint(SKY, 0.22));
     ui.icon(Mark::Book, 32., 31., 22., color);
     ui.line(
         if d.counter {
@@ -243,10 +269,11 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
     );
     ui.center(&format!("第 {wave} 波"), 193., 49., 16., color, 72.);
     ui.line("控制", pt(33., 82.), 15., MUTED, 32., false);
-    ui.meter(72., 71., 99., 7., hp / 100., color);
+    quarters(ui, 72., 71., 99., hp / 100., color);
     ui.center(&format!("{:.0}%", hp.ceil()), 200., 82., 16., color, 50.);
     let right = l.w - 198.;
-    ui.surface(right, 18., 180., panel_height(wave));
+    panel(ui, right, 18., 180., panel_height(wave));
+    ui.tile(right + 13., 55., 154., 1., 0., tint(SKY, 0.22));
     ui.icon(Mark::Star, right + 13., 30., 19., SUN);
     ui.line(
         &format!("余额  {}", d.cash),
@@ -364,7 +391,7 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
     } else {
         flank_hud(ui, d, &r.mini_frogs, alive, width);
     }
-    if d.wave > 1 && d.speaker() > 0 {
+    if d.wave > 1 && d.speaker() > 0 && !cart_prompt {
         let in_range = r.mini_frogs.iter().any(|f| f.hp > 0. && f.pos.y > -160.);
         let ready = d.cooldown <= 0. && in_range;
         let text = if ready {
@@ -376,7 +403,7 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
         };
         let touch = controls::touch_screen();
         let y = l.h - if touch { 177. } else { 72. };
-        ui.surface(mid - 83., y, 166., 47.);
+        panel(ui, mid - 83., y, 166., 47.);
         if !touch {
             ui.key("6", mid - 68., y + 12., 27., ready);
         }
@@ -393,16 +420,16 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense) {
 
 // Trace the same route as a live runner. No separate waypoint list to
 // drift away from the playable path when a ramp or obstacle moves.
-fn route(mid: Vec2, k: f32, lane: usize) {
-    let mut pos = approach::spawn(lane, 0);
-    let mut step = 0;
-    let mut a = mid + pos * k;
-    for i in 0..80 {
-        let done = approach::advance(&mut pos, lane, 0, &mut step, 5.);
-        let b = mid + pos * k;
+fn route(mid: Vec2, k: f32, lane: usize, defense: &Defense) {
+    let path = defense.flow_preview(lane, 0);
+    let mut advance = 0.;
+    for segment in path.windows(2) {
+        let [a, b] = [segment[0], segment[1]].map(|pos| mid + pos * k);
         draw_line(a.x, a.y, b.x, b.y, 5., tint(NIGHT, 0.72));
         draw_line(a.x, a.y, b.x, b.y, 2.7, c(CORAL));
-        if i % 6 == 3 {
+        advance += segment[0].distance(segment[1]);
+        if advance >= 26. {
+            advance = 0.;
             let d = (b - a).normalize_or_zero();
             let side = d.perp() * 5.;
             draw_triangle(b + d * 4., b - d * 6. + side, b - d * 6. - side, c(NIGHT));
@@ -413,27 +440,22 @@ fn route(mid: Vec2, k: f32, lane: usize) {
                 c(CORAL),
             );
         }
-        if done {
-            break;
-        }
-        a = b;
     }
 }
 
 pub(super) fn map(r: &Raid, mid: Vec2, k: f32, d: &Defense, loot: &[Loot]) {
     for lane in 0..2 {
-        route(mid, k, lane);
+        route(mid, k, lane, d);
     }
-    for wall in barricades() {
+    for wall in d.field.footprints() {
         let p = mid + wall.p * k;
-        let dx = (wall.radius.x * k).max(2.);
-        draw_line(
-            p.x - dx,
-            p.y,
-            p.x + dx,
-            p.y,
-            if wall.top > 2. { 3. } else { 1.5 },
-            c(0xf29e41),
+        let r = (wall.radius * k).max(Vec2::splat(0.9));
+        draw_rectangle(
+            p.x - r.x,
+            p.y - r.y,
+            2. * r.x,
+            2. * r.y,
+            tint(if wall.top > 3.5 { 0x67c9ee } else { 0xf29e41 }, 0.85),
         );
     }
     for item in loot {

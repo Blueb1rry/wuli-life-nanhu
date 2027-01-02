@@ -22,7 +22,7 @@ impl FieldKit {
 impl Game {
     pub(crate) fn deploy(&mut self, index: usize) {
         self.start_extraction_at(index);
-        let bag = self.store.issue();
+        let bag = self.store.issue_library();
         self.raid.apply_kit(bag);
     }
     pub(crate) fn settle_bag(&mut self) {
@@ -264,6 +264,28 @@ impl Raid {
 mod tests {
     use super::*;
     #[test]
+    fn new_library_deployments_use_field_guns_without_spending_archived_stock() {
+        let mut g = Game::default();
+        g.store.selected = [22, 32];
+        g.store.guns[22] = 8;
+        g.store.guns[32] = 4;
+        let before = g.store;
+        g.deploy_defense(0);
+        for (k, id) in WEAPONS.into_iter().zip(DEFAULT_GUNS) {
+            assert_eq!(g.raid.gun_id(k), Some(id));
+        }
+        assert_eq!(g.store, before);
+        g.leave_extraction();
+        g.deploy(0);
+        for (k, id) in WEAPONS.into_iter().zip(DEFAULT_GUNS) {
+            assert_eq!(g.raid.gun_id(k), Some(id));
+            assert_eq!(g.store.guns[id], before.guns[id] - 1);
+        }
+        assert_eq!(g.store.selected, before.selected);
+        assert_eq!(g.store.guns[22], 8);
+        assert_eq!(g.store.guns[32], 4);
+    }
+    #[test]
     fn deployed_outfit_survives_weapon_switches_and_failed_rounds() {
         let mut g = Game::default();
         assert_eq!(g.raid.outfit(), (0, 0));
@@ -351,6 +373,15 @@ mod tests {
             }
         }
     }
+    fn deploy_catalog_gun(game: &mut Game, id: usize) {
+        if crate::armory::FIELD_GUNS.contains(&id) {
+            game.deploy(0);
+        } else {
+            // Exercise legacy models still used by resumed rounds.
+            game.start_extraction_at(0);
+            game.raid.apply_kit(game.store.issue());
+        }
+    }
     #[test]
     fn all_gun_grips_stay_aligned_through_inspection_and_reload() {
         let cam = Some((Vec3::ZERO, Vec3::NEG_Z, Vec3::X, Vec3::Y));
@@ -359,7 +390,7 @@ mod tests {
             game.store.guns[id] = 1;
             game.store.equip(id);
             game.store.plan[0] = 160;
-            game.deploy(0);
+            deploy_catalog_gun(&mut game, id);
             let r = &mut game.raid;
             r.sortie.as_mut().unwrap().landing = None;
             let k = WEAPONS[crate::armory::slot(id)];
@@ -401,7 +432,7 @@ mod tests {
             game.store.guns[id] = 1;
             game.store.equip(id);
             game.store.plan[0] = 160;
-            game.deploy(0);
+            deploy_catalog_gun(&mut game, id);
             let r = &mut game.raid;
             r.sortie.as_mut().unwrap().landing = None;
             let k = WEAPONS[crate::armory::slot(id)];

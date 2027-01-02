@@ -96,7 +96,7 @@ fn bars(s: &mut Scene, p: Vec3, level: u8, tint: u32) {
     }
 }
 
-fn bump(s: &mut Scene, level: u8, flash: f32) {
+fn bump(s: &mut Scene, level: u8, flash: f32, raised: bool) {
     // Sample across the band so the black/yellow blocks follow the side steps.
     let (sin, cos) = s.yaw.sin_cos();
     let base = s.origin.xz();
@@ -105,6 +105,9 @@ fn bump(s: &mut Scene, level: u8, flash: f32) {
     // between two support surfaces, where midpoint heights are not linear.
     let center_y = floor(base);
     let drape = |v: Vec3| {
+        if raised {
+            return v;
+        }
         let xz = base + pt(cos * v.x - sin * v.z, sin * v.x + cos * v.z);
         v + Y * (floor(xz) - center_y)
     };
@@ -332,6 +335,8 @@ fn shrub(s: &mut Scene, level: u8, flash: f32, t: f32) {
 }
 
 fn rack(s: &mut Scene, level: u8, flash: f32) {
+    // A continuous crossbar connects the staggered bike frames.
+    part(s, Y * 0.50, vec3(2. * row::HALF, 0.16, 0.18), STEEL);
     for i in [-1., 0., 1.] {
         let side = if i == 0. { -1. } else { 1. };
         let p = vec3(i * 0.46, 0.32 + (i + 1.) * 0.05, i * 0.48);
@@ -526,54 +531,50 @@ fn gate(s: &mut Scene, level: u8, flash: f32, t: f32) {
     }
 }
 
+mod ding;
+pub(super) use ding::ding_cart;
+
+// Only the roadside sign stays at the deployment anchor when the cart leaves.
 fn shuttle(s: &mut Scene, level: u8, flash: f32) {
-    let green = 0x23b982;
-    let p = vec3(-0.20, 0.38, flash * 0.56);
-    for side in [-1., 1.] {
-        for z in [-0.93, 0.93] {
-            let wheel = p + vec3(side * 0.77, -0.09, z);
-            part(s, wheel, vec3(0.23, 0.62, 0.59), DARK);
-            lamp(s, wheel + X * (side * 0.122), Y * 0.15, Z * 0.15, STEEL);
-        }
-        part(
-            s,
-            p + vec3(0., 0.38, 1.34 * side),
-            vec3(1.58, 0.47, 0.12),
-            green,
-        );
-        for x in [-0.54, 0.54] {
-            lamp(
-                s,
-                p + vec3(x, 0.4, 1.41 * side),
-                X * 0.173,
-                Y * 0.068,
-                if side > 0. { CREAM } else { PINK },
-            );
-        }
-        for z in [-1.17, 0., 1.17] {
-            part(
-                s,
-                p + vec3(side * 0.71, 1.02, z),
-                vec3(0.076, 1.17, 0.08),
-                CREAM,
-            );
-        }
-    }
-    part(s, p + Y * 0.36, vec3(1.59, 0.57, 2.61), CREAM);
-    part(s, p + Y * 1.13, vec3(1.38, 0.96, 2.36), 0x295970);
-    part(s, p + Y * 1.64, vec3(1.73, 0.145, 2.82), green);
-    part(s, p + Y * 1.74, vec3(1.4, 0.10, 2.45), CREAM);
-    bars(s, p + vec3(0., 0.4, 1.43), level, SUN);
     let stop = X * 1.17;
     part(s, stop + Y * 1.17, vec3(0.11, 2.49, 0.11), STEEL);
-    part(s, stop + Y * 2.13, vec3(0.97, 0.91, 0.17), green);
-    for z in [-0.10, 0.10] {
-        let q = stop + vec3(0., 2.13, z);
-        lamp(s, q, X * 0.31, Y * 0.25, CREAM);
-        lamp(s, q + Z * z * 0.12 + Y * 0.052, X * 0.25, Y * 0.10, DARK);
+    part(s, stop + Y * 2.13, vec3(0.97, 0.91, 0.17), 0x24629e);
+    for sign in [-1., 1.] {
+        let q = stop + vec3(0., 2.17, 0.09 * sign);
+        lamp(s, q, X * (0.31 * sign), Y * 0.25, CREAM);
+        lamp(
+            s,
+            q + Z * (sign * 0.01) + Y * 0.052,
+            X * (sign * 0.25),
+            Y * 0.10,
+            DARK,
+        );
         for x in [-0.19, 0.19] {
-            lamp(s, q + vec3(x, -0.27, 0.), X * 0.058, Y * 0.065, CREAM);
+            lamp(
+                s,
+                q + vec3(x, -0.27, 0.),
+                X * (sign * 0.058),
+                Y * 0.065,
+                CREAM,
+            );
+            lamp(
+                s,
+                q + vec3(x, -0.15, sign * 0.01),
+                X * (sign * 0.047),
+                Y * 0.036,
+                STEEL,
+            );
         }
+        bars(s, q - Y * 0.406, level, if flash > 0. { MINT } else { SUN });
+    }
+}
+
+// Position and relative heights at both ends of the book's arc.
+pub(super) struct Anchor(pub(super) Vec2, pub(super) f32, pub(super) f32);
+
+impl From<Vec2> for Anchor {
+    fn from(p: Vec2) -> Self {
+        Self(p, 0., 0.)
     }
 }
 
@@ -581,15 +582,16 @@ fn shuttle(s: &mut Scene, level: u8, flash: f32) {
 pub(super) fn draw(
     s: &mut Scene,
     kind: usize,
-    p: Vec2,
+    at: impl Into<Anchor>,
     level: u8,
     yaw: f32,
     flash: f32,
     t: f32,
     target: Option<Vec2>,
 ) {
-    let h = floor(p);
-    let base = footing(kind, p, yaw, h);
+    let Anchor(p, lift, target_lift) = at.into();
+    let h = floor(p) + lift;
+    let base = (lift == 0.).then(|| footing(kind, p, yaw, h)).flatten();
     let foot = xyz(p, base.map_or(h, |(_, top)| top));
     let flash = flash.clamp(0., 1.);
     let saved = (s.origin, s.yaw);
@@ -598,7 +600,7 @@ pub(super) fn draw(
         && flash > 0.
         && let Some(q) = target
     {
-        s.origin = Vec3::ZERO;
+        s.origin = Y * (target_lift * (1. - flash));
         s.yaw = 0.;
         fixtures::flying_book(s, foot + Y * 1.673, q, 1. - flash);
     }
@@ -635,7 +637,7 @@ pub(super) fn draw(
         }
         s.origin = foot + Y * 0.053;
         match kind {
-            0 => bump(s, level, flash),
+            0 => bump(s, level, flash, lift > 0.),
             1 => books(s, level, flash),
             2 => tunnel(s, level, flash, t),
             3 => dance(s, level, flash, t),
@@ -654,6 +656,50 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raised_launcher_art_contacts_and_bullet_hits_move_together() {
+        let map = field::Field::layout(0);
+        let deck = map
+            .footprints()
+            .find(|s| s.top > 3.6 && map.support(s.p).is_some())
+            .unwrap();
+        let p = deck.p;
+        let mut b = Tower::new(1, p, 0.6);
+        b.lift = deck.top - floor(p);
+        assert!(b.supported(&map));
+        let vertices = |lift| {
+            let mut scene = Scene::render_only();
+            draw(
+                &mut scene,
+                b.kind,
+                Anchor(p, lift, 0.),
+                b.level,
+                b.yaw,
+                0.,
+                0.,
+                None,
+            );
+            scene
+                .parts
+                .iter()
+                .flat_map(|mesh| mesh.vertices.iter().map(|v| v.position))
+                .collect::<Vec<_>>()
+        };
+        let ground = vertices(0.);
+        let raised = vertices(b.lift);
+        assert!(!ground.is_empty());
+        assert_eq!(ground.len(), raised.len());
+        for (a, b) in ground.into_iter().zip(raised) {
+            assert!(b.distance(a + Vec3::Y * deck.top) < 0.001);
+        }
+        assert!(b.solids().all(|s| s.base >= deck.top - 0.01));
+        let from = xyz(p - Vec2::Y * 5., 0.8);
+        let to = xyz(p + Vec2::Y * 5., 0.8);
+        let offset = Vec3::Y * b.lift;
+        assert!(b.ray_hit(from, to).is_none());
+        assert!(b.ray_hit(from + offset, to + offset).is_some());
+    }
 
     #[test]
     fn construction_art_is_bounded_and_keeps_scene_contacts_and_transform() {

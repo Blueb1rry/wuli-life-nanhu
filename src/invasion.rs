@@ -1617,7 +1617,8 @@ impl Game {
         if self.raid.mantle.is_some() {
             self.raid.ads = 0.;
         }
-        let can_ads = !self.motion.dive.submerged()
+        let can_ads = !self.raid.driving_cart()
+            && !self.motion.dive.submerged()
             && !self.vehicle_action_active()
             && !self.bird
             && !self.bike
@@ -1667,7 +1668,9 @@ impl Game {
             fire
         };
         let inspect_key = if self.raid.extracting() { F } else { I };
-        let slots = if self.raid.extracting() {
+        let slots = if self.raid.driving_cart() {
+            0
+        } else if self.raid.extracting() {
             6
         } else if can_ads {
             3
@@ -1728,7 +1731,7 @@ impl Game {
                 self.h > ground(self.p) + 0.45
             },
             first_person: first,
-            in_vehicle: self.driving || self.bike,
+            in_vehicle: self.driving || self.bike || self.raid.driving_cart(),
             mouse_delta: keys.mouse,
             cam_pos: cam.position,
             cam_fwd,
@@ -4133,6 +4136,9 @@ impl Raid {
         };
         // Also validate pre-existing actors on the first live frame.
         self.mini_frogs.retain_mut(|f| {
+            if self.sortie.as_ref().is_some_and(|s| s.on_watchtower(f.id)) {
+                return true;
+            }
             let Some(grid) = grid_for(f.pos) else {
                 return true;
             };
@@ -4986,6 +4992,7 @@ impl Raid {
                         || kind.boss_damage() * 1.4,
                         |id| crate::armory::GUNS[id].damage,
                     );
+                    self.round_impulse(id, kind, damage);
                     let killed = self.damage_mini_frog(idx, damage * self.weapon_bonus());
                     if self.hit_sfx == 6 {
                         self.hit_sfx = 0;
@@ -5086,6 +5093,11 @@ impl Raid {
                 }
                 HitEvent::Building(sid, at, kind) => {
                     if self.extracting() {
+                        let damage = self.gun_id(kind).map_or_else(
+                            || kind.boss_damage(),
+                            |id| crate::armory::GUNS[id].damage,
+                        );
+                        self.strike_fence(at, damage);
                         self.spawn_hit_sparks(at, 0xb9d4e3, 3);
                         continue;
                     }

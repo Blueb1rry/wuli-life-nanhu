@@ -122,6 +122,35 @@ pub(super) fn backdrop(l: &Layout, r: Rect, tint: u32) {
     }
 }
 
+// Light the silhouette from behind without modifying the shared gun textures.
+pub(super) fn plinth(l: &Layout, r: Rect, active: bool) {
+    use macroquad::models::{Mesh, Vertex, draw_mesh};
+    let mut mesh = Mesh {
+        vertices: Vec::with_capacity(9),
+        indices: Vec::with_capacity(24),
+        texture: None,
+    };
+    for j in 0..3 {
+        for i in 0..3 {
+            let u = i as f32 * 0.5;
+            let v = j as f32 * 0.5;
+            let t = (1. - (u + 0.24 * v - 0.65).abs()) * (1. - 0.85 * (v - 0.4).abs());
+            let light = t * if active { 0.36 } else { 0.25 };
+            let col = Color::new(0.09 + light, 0.18 + light, 0.24 + light, 1.);
+            mesh.vertices.push(Vertex::new2(
+                l.point(r.x + r.w * u, r.y + r.h * v).extend(0.),
+                Vec2::ZERO,
+                col,
+            ));
+            if i > 0 && j > 0 {
+                let k = j * 3 + i;
+                mesh.indices.extend([k - 4, k - 3, k, k - 4, k, k - 1]);
+            }
+        }
+    }
+    draw_mesh(&mesh);
+}
+
 pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize, defense: bool) {
     draw_rectangle(0., 0., l.w, l.h, Color::new(0.008, 0.025, 0.046, 0.78));
     l.rect(Rect::new(0., 0., WIDTH, HEIGHT), c(0x0b1826));
@@ -167,8 +196,6 @@ pub(super) fn header(l: &Layout, f: &Font, g: &Game, section: usize, defense: bo
         }
         let tone = if sel {
             MINT
-        } else if i == OUTFITS {
-            SUN
         } else if hover {
             0xffffff
         } else {

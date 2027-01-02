@@ -19,6 +19,7 @@ impl Raid {
             return;
         }
         let mut duration: f32 = if heavy { 0.60 } else { 0.46 };
+        let mut support = 0.;
         if let Some(d) = &mut s.defense {
             let Some(r) = d.runners.iter_mut().find(|r| r.id == f.id) else {
                 return;
@@ -27,6 +28,7 @@ impl Raid {
             if duration == 0. {
                 return;
             }
+            support = r.perch.max(r.walking_lift(&d.towers, f.pos));
             r.delay = r.delay.max(duration);
             r.windup = 0.;
             r.recover = 0.;
@@ -34,10 +36,7 @@ impl Raid {
         }
         // Ground the interrupted hop without moving the actor off its route.
         f.hop_phase = 0.;
-        f.y = s
-            .defense
-            .as_ref()
-            .map_or(0., |d| assault::vault_height(&d.towers, f.pos));
+        f.y = support;
         s.blade_staggers.push((f.id, duration + IMMUNITY));
     }
 }

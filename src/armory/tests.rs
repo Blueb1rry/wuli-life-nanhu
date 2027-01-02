@@ -22,6 +22,33 @@ fn saved_selections_keep_their_ids_and_stock_in_both_modes() {
 }
 
 #[test]
+fn library_view_preserves_old_stock_and_only_debits_the_previewed_slots() {
+    for id in 0..GUNS.len() {
+        let mut original = Armory::default();
+        original.guns.fill(2);
+        let k = slot(id);
+        original.selected[k] = id;
+        let view = original.library();
+        let selected = if FIELD_GUNS.contains(&id) {
+            id
+        } else {
+            DEFAULT_GUNS[k]
+        };
+        assert_eq!(view.selected[k], selected);
+        assert_eq!(view.guns, original.guns);
+        assert_eq!(view.defense_bag().guns[k], Some(selected));
+        let mut issued = original;
+        assert_eq!(issued.issue_library(), view.bag());
+        assert_eq!(issued.selected, original.selected);
+        issued.recover(view.bag(), [0; 2]);
+        assert_eq!(issued, original);
+        issued.guns[selected] = 0;
+        assert_eq!(issued.issue_library().guns[k], None);
+        assert_eq!(issued.stock[k], original.stock[k]);
+    }
+}
+
+#[test]
 fn every_gun_is_bought_once_and_equipped_in_the_matching_slot() {
     for (id, gun) in GUNS.iter().enumerate() {
         let mut a = Armory::default();

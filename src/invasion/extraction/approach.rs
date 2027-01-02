@@ -13,6 +13,7 @@ pub(super) const ROUTES: usize = 3;
 // Preserve the file through the turn so knockback retraces the same corners.
 pub(super) const FORK: usize = 7;
 pub(super) const JOIN: usize = 12;
+pub(super) const PATH_LEN: usize = 22;
 
 // A fresh runner has only a file. The remaining groups of six slots encode
 // a committed path through the plaza, including the original marked route.
@@ -56,7 +57,7 @@ pub(super) fn front(lane: usize) -> Vec2 {
     pt(side(lane) * 23., -130.)
 }
 
-pub(super) fn path(lane: usize, slot: usize) -> [Vec2; 22] {
+pub(super) fn path(lane: usize, slot: usize) -> [Vec2; PATH_LEN] {
     let square = |x: f32, z| pt(side(lane) * x, z);
     let at = |x: f32, z| CENTER + square(x, z);
     let offset = OFFSETS[slot % FILES];
@@ -130,7 +131,12 @@ pub(super) fn advance(
     step: &mut usize,
     distance: f32,
 ) -> bool {
-    let path = path(lane, slot);
+    along(&path(lane, slot), pos, step, distance)
+}
+
+// The plaza may insert bends. Movement and knockback both consume the same
+// metric length, including the unused part of a frame at each bend.
+pub(super) fn along(path: &[Vec2], pos: &mut Vec2, step: &mut usize, distance: f32) -> bool {
     // Step is the index at the start of the current segment. A broadcast
     // can push a runner back across several corners, even from the goal.
     let back = distance < 0.;

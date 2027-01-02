@@ -462,9 +462,12 @@ impl Raid {
             } else {
                 reach
             };
-            if self.player.distance_squared(p) > radius * radius
-                || (self.player_h - floor(p)).abs() > 2.
-                || !run.close_path_clear(self.player, p, self.mini_walls.as_ref())
+            let by_cart = run.loot[i].kind != Kind::Supply
+                && run.defense.as_ref().is_some_and(|d| d.cart_collects(p));
+            if !by_cart
+                && (self.player.distance_squared(p) > radius * radius
+                    || (self.player_h - floor(p)).abs() > 2.
+                    || !run.close_path_clear(self.player, p, self.mini_walls.as_ref()))
             {
                 i += 1;
                 continue;
@@ -728,10 +731,13 @@ impl Raid {
         ] {
             *timer = (*timer - dt).max(0.);
         }
-        self.step_loadout(dt, input, carry);
-        self.step_running(dt, input);
+        if !self.driving_cart() {
+            self.step_loadout(dt, input, carry);
+            self.step_running(dt, input);
+        }
         self.step_firearms(dt, cap);
         if defending {
+            self.step_shuttle(dt);
             self.advance_defense(dt, input.cast, cap);
         } else {
             self.step_minions(dt, 1., cap);

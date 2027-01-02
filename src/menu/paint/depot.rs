@@ -19,22 +19,13 @@ struct InputState {
 }
 use crate::armory::{FIELD_GUNS, GUNS, ITEMS, KNIVES, PRICE, STEP, blade_price, slot};
 
-const MINT: u32 = 0x75e1c6;
-const DIM: u32 = 0x9bbaca;
+const MINT: u32 = 0x72e7dc;
+const DIM: u32 = 0xa7c1cf;
 const INK: u32 = 0x0b2231;
 const TILE: u32 = 0x20394d;
 const TABS: [&str; 4] = ["我的仓库", "枪械", "近战", "外观搭配"];
 const FIREARMS: usize = 1;
 
-// Presentation order only. Inventory, previews and saves use stable gun IDs.
-fn gun_order() -> impl Iterator<Item = usize> {
-    FIELD_GUNS
-        .into_iter()
-        .chain((0..GUNS.len()).filter(|id| !FIELD_GUNS.contains(id)))
-}
-fn gun_at(row: usize) -> usize {
-    gun_order().nth(row).expect("valid catalog row")
-}
 const BLADES: usize = 2;
 const OUTFITS: usize = 3;
 const BACK: Rect = Rect::new(880., 22., 154., 46.);
@@ -60,23 +51,24 @@ fn tab(i: usize) -> Rect {
     let width = (WIDTH - 48.) / TABS.len() as f32;
     Rect::new(24. + i as f32 * width, 81., width, 52.)
 }
-fn line_item(i: usize) -> Rect {
-    Rect::new(24., 157. + i as f32 * 73., 448., 66.)
+fn line_item(section: usize, i: usize) -> Rect {
+    let pitch = if section == FIREARMS { 105. } else { 73. };
+    Rect::new(24., 157. + i as f32 * pitch, 448., pitch - 8.)
 }
 fn toggle(i: usize) -> Rect {
-    Rect::new(382., 197. + i as f32 * 75., 116., 45.)
+    Rect::new(382., 193. + i as f32 * 64., 116., 45.)
 }
 fn switch(i: usize) -> Rect {
-    Rect::new(512., 197. + i as f32 * 75., 148., 45.)
+    Rect::new(512., 193. + i as f32 * 64., 148., 45.)
 }
 fn less(i: usize) -> Rect {
-    Rect::new(376., 347. + i as f32 * 75., 44., 45.)
+    Rect::new(376., 359. + i as f32 * 68., 44., 45.)
 }
 fn more(i: usize) -> Rect {
-    Rect::new(465., 347. + i as f32 * 75., 44., 45.)
+    Rect::new(465., 359. + i as f32 * 68., 44., 45.)
 }
 fn buy_item(i: usize) -> Rect {
-    Rect::new(521., 347. + i as f32 * 75., 139., 45.)
+    Rect::new(521., 359. + i as f32 * 68., 139., 45.)
 }
 const KNIFE: Rect = Rect::new(710., 267., 300., 44.);
 fn center(l: &Layout, f: &Font, name: &str, x: f32, y: f32, px: f32, col: u32) {
@@ -138,7 +130,7 @@ pub(in crate::menu) struct Depot {
 impl Depot {
     #[cfg(target_arch = "wasm32")]
     pub(in crate::menu) fn showing_guns(&self) -> bool {
-        self.section == FIREARMS
+        matches!(self.section, 0 | FIREARMS)
     }
     pub(in crate::menu) fn new(defense: bool) -> Self {
         Self {
@@ -185,13 +177,13 @@ impl Depot {
         match self.section {
             0 => 5,
             BLADES => KNIVES.len(),
-            FIREARMS => GUNS.len(),
+            FIREARMS => FIELD_GUNS.len(),
             _ => 0,
         }
     }
     fn id(&self) -> usize {
         if self.section == FIREARMS {
-            gun_at(self.index)
+            FIELD_GUNS[self.index]
         } else {
             self.index
         }
@@ -330,9 +322,9 @@ impl Depot {
                     }
                     .into();
                 } else if hit(switch(i)) || (self.index == i && pressed(E)) {
-                    let id = a.selected[i];
+                    let id = a.library().selected[i];
                     self.goto(FIREARMS);
-                    self.index = gun_order().position(|v| v == id).unwrap_or(0);
+                    self.index = FIELD_GUNS.iter().position(|&v| v == id).unwrap_or(0);
                     return false;
                 }
             }
@@ -376,7 +368,7 @@ impl Depot {
             }
             let start = self.index / SIZE * SIZE;
             for i in 0..SIZE {
-                if start + i < self.len() && hit(line_item(i)) {
+                if start + i < self.len() && hit(line_item(self.section, i)) {
                     self.item(start + i);
                 }
             }
@@ -396,7 +388,7 @@ impl Depot {
             } else if hit(BUY) || pressed(Enter) {
                 self.msg = a.buy_gun(id, bank)
             } else if hit(EQUIP) || pressed(E) {
-                self.msg = if self.defense && FIELD_GUNS.contains(&id) {
+                self.msg = if self.defense {
                     a.borrow_gun(id)
                 } else {
                     a.equip(id)
@@ -421,7 +413,7 @@ impl Depot {
         let hint = if !self.msg.is_empty() {
             self.msg.as_str()
         } else if self.defense && matches!(self.section, 0 | FIREARMS) {
-            "守馆可免费借用前四把枪，不扣库存。搜打撤需自备枪械和弹药。"
+            "守馆免费借用，不扣库存。购买的枪械和弹药可带入南湖突围。"
         } else if self.section == 0 {
             "成功撤离带回装备和剩余物资。失败损失带入物品，近战武器永久保留。"
         } else if controls::touch_screen() {
@@ -454,162 +446,217 @@ impl Depot {
         );
     }
     fn loadout(&self, l: &Layout, f: &Font, g: &Game) {
-        let a = &g.store;
+        let a = &g.store.library();
         let bag = if self.defense {
             a.defense_bag()
         } else {
             a.bag()
         };
-        for (x, s) in [
-            (40., "物品"),
-            (245., "库存"),
-            (380., "本局携带"),
-            (520., "换装 / 补给"),
-        ] {
-            l.text(f, s, x, 176., 15., c(DIM));
-        }
-        for i in 0..5 {
-            let y = 188. + i as f32 * 75.;
-            let cy = y + 32.;
-            l.rect(
-                Rect::new(24., y, 652., 64.),
-                c(if i == self.index { 0x1a4354 } else { 0x132839 }),
+        let pointer = l.local(mouse_position().into());
+        let row = |index, y, h| {
+            if self.index == index {
+                l.rect(Rect::new(24., y, 652., h), c(0x163746));
+                l.rect(Rect::new(24., y, 3., h), c(MINT));
+            }
+        };
+        let action = |r: Rect, label: &str, tone| {
+            let hover = r.contains(pointer);
+            if hover {
+                l.rect(r, c(TILE));
+            }
+            outline(l, r, 1., if hover { MINT } else { RULE });
+            center(l, f, label, r.center().x, r.center().y + 6., 17., tone);
+        };
+        l.rect(Rect::new(24., 183., 652., 129.), c(0x102535));
+        l.text(f, "出击武器", 36., 171., 18., WHITE);
+        center(l, f, "库存", 305., 171., 15., DIM);
+        center(l, f, "本局携带", 440., 171., 15., DIM);
+        center(l, f, "换装", 586., 171., 15., DIM);
+        for (i, id) in a.selected.into_iter().enumerate() {
+            let cy = toggle(i).center().y;
+            row(i, cy - 32., 64.);
+            plinth(l, Rect::new(29., cy - 28., 134., 56.), self.index == i);
+            self.viewer
+                .list
+                .slotted(l, Rect::new(34., cy - 29., 124., 58.), id, a.skin);
+            l.text(f, GUNS[id].name, 167., cy - 1., 21., WHITE);
+            l.text(
+                f,
+                if i == 0 {
+                    "1   主武器"
+                } else {
+                    "2   狙击枪"
+                },
+                167.,
+                cy + 20.,
+                14.,
+                c(DIM),
             );
-            if self.index == i {
-                l.rect(Rect::new(24., y, 4., 64.), c(MINT));
-            }
-            if i < 2 {
-                let id = a.selected[i];
-                l.text(f, &format!("0{}", i + 1), 39., cy + 5., 17., c(MINT));
-                l.text(f, GUNS[id].name, 78., cy + 6., 20., WHITE);
-                l.text(
-                    f,
-                    &format!("{} 把", a.guns[id]),
-                    245.,
-                    cy + 6.,
-                    18.,
-                    c(PALE),
-                );
-                let label = if !a.enabled[i] {
-                    "已卸下"
-                } else if self.defense && bag.guns[i] == Some(id) {
-                    "守馆借用"
-                } else if a.guns[id] == 0 {
-                    "无库存"
-                } else if bag.guns[i].is_none() {
-                    "缺弹药"
-                } else {
-                    "携带中"
-                };
-                button(
-                    l,
-                    f,
-                    toggle(i),
-                    label,
-                    if bag.guns[i].is_some() {
-                        0x236359
-                    } else {
-                        0x324859
-                    },
-                );
-                button(l, f, switch(i), "换枪 / 购买", 0x28506a);
+            center(
+                l,
+                f,
+                &format!("{} 把", a.guns[id]),
+                305.,
+                cy + 6.,
+                17.,
+                PALE,
+            );
+            let equipped = bag.guns[i] == Some(id);
+            let label = if !a.enabled[i] {
+                "已卸下"
+            } else if self.defense && equipped {
+                "守馆借用"
+            } else if a.guns[id] == 0 {
+                "无库存"
+            } else if !equipped {
+                "缺弹药"
             } else {
-                let k = i - 2;
-                let col = if k == 2 { MINT } else { SUN };
-                if k == 2 {
-                    l.rect(Rect::new(46., cy - 12., 8., 24.), c(col));
-                    l.rect(Rect::new(38., cy - 4., 24., 8.), c(col));
-                } else {
-                    for j in 0..3 {
-                        l.rect(Rect::new(39. + j as f32 * 9., cy - 9., 6., 19.), c(col));
-                    }
-                }
-                l.text(f, ITEMS[k], 78., cy - 1., 18., WHITE);
-                l.text(
-                    f,
-                    &format!("每份 ×{}    实带 {}", STEP[k], bag.supplies[k]),
-                    78.,
-                    cy + 19.,
-                    13.,
-                    c(if bag.supplies[k] < a.plan[k] {
-                        SUN
-                    } else {
-                        DIM
-                    }),
-                );
-                l.text(f, &a.stock[k].to_string(), 245., cy + 6., 19., c(PALE));
-                button(l, f, less(k), "-", 0x2a4d60);
-                center(l, f, &a.plan[k].to_string(), 442., cy + 6., 18., 0xffffff);
-                button(l, f, more(k), "+", 0x2a4d60);
-                button(l, f, buy_item(k), &format!("购买   {}", PRICE[k]), SUN);
+                "携带中"
+            };
+            let state = if equipped && a.enabled[i] { MINT } else { DIM };
+            if toggle(i).contains(pointer) {
+                l.rect(toggle(i), c(TILE));
             }
+            outline(l, Rect::new(392., cy - 7., 14., 14.), 1.5, state);
+            if equipped && a.enabled[i] {
+                l.rect(Rect::new(395., cy - 4., 8., 8.), c(state));
+            }
+            l.text(f, label, 416., cy + 6., 16., c(state));
+            action(switch(i), "换枪 / 购买", PALE);
         }
-        let panel = Rect::new(690., 157., 344., 411.);
-        l.rect(panel, c(0x132839));
-        let equipped = Look::equipped(a);
-        let scene = Rect::new(690., 157., 344., 105.);
-        backdrop(l, scene, crate::wardrobe::SKINS[a.skin as usize].colors[0]);
-        self.room
-            .stage
-            .worn(l, Rect::new(845., 158., 184., 104.), equipped, None);
-        l.text(f, KNIVES[a.blade as usize], 710., 189., 23., WHITE);
-        l.text(
-            f,
-            &format!("手套   {}", crate::wardrobe::GLOVES[a.glove as usize].name),
-            710.,
-            219.,
-            15.,
-            c(PALE),
-        );
-        l.text(
-            f,
-            &format!("刀皮   {}", crate::wardrobe::SKINS[a.skin as usize].name),
-            710.,
-            242.,
-            15.,
-            c(PALE),
-        );
-        button(l, f, KNIFE, "选择近战武器", TILE);
-        button(l, f, FIT, "外观搭配    F", MINT);
-        l.line(pt(721., 369.), pt(1009., 369.), 1., c(0x375563));
-        l.text(f, "撤离带回", 721., 401., 20., WHITE);
-        l.text(
-            f,
-            &format!("物资包  {}       稀有包  {}", a.packs[0], a.packs[1]),
-            721.,
-            439.,
-            17.,
-            c(SUN),
-        );
-        button(
+
+        l.text(f, "随身补给", 36., 338., 17., WHITE);
+        center(l, f, "库存", 305., 338., 15., DIM);
+        center(l, f, "携带计划", 442., 338., 15., DIM);
+        center(l, f, "补充库存", 590., 338., 15., DIM);
+        l.rect(Rect::new(24., 349., 652., 213.), c(0x102535));
+        for k in 0..3 {
+            // Align labels, selection and purchase buttons to the same centres.
+            let cy = less(k).center().y;
+            row(k + 2, cy - 32., 64.);
+            if k == 2 {
+                l.rect(Rect::new(58., cy - 11., 7., 22.), c(MINT));
+                l.rect(Rect::new(50.5, cy - 3.5, 22., 7.), c(MINT));
+            } else {
+                let count = if k == 0 { 3 } else { 2 };
+                let h = if k == 0 { 15. } else { 21. };
+                for j in 0..count {
+                    let x = 62. + (j as f32 - (count - 1) as f32 / 2.) * 9.;
+                    l.line(pt(x, cy + h * 0.5), pt(x, cy - h * 0.35), 5., c(DIM));
+                    l.line(pt(x, cy - h * 0.35), pt(x, cy - h * 0.57), 3., c(DIM));
+                    l.rect(Rect::new(x - 3., cy + h * 0.5 + 1., 6., 2.), c(DIM));
+                }
+            }
+            l.text(f, ITEMS[k], 94., cy - 1., 18., WHITE);
+            let note = format!("每份 ×{}    实带 {}", STEP[k], bag.supplies[k]);
+            l.text(
+                f,
+                &note,
+                94.,
+                cy + 20.,
+                14.,
+                c(if bag.supplies[k] < a.plan[k] {
+                    SUN
+                } else {
+                    DIM
+                }),
+            );
+            center(l, f, &a.stock[k].to_string(), 305., cy + 6., 18., PALE);
+            for (r, label) in [(less(k), "-"), (more(k), "+")] {
+                if r.contains(pointer) {
+                    l.rect(r, c(TILE));
+                }
+                center(l, f, label, r.center().x, cy + 6., 22., MINT);
+            }
+            center(l, f, &a.plan[k].to_string(), 442., cy + 6., 18., 0xffffff);
+            let price = format!("购买   {}", PRICE[k]);
+            let tone = if self.defense { DIM } else { SUN };
+            action(buy_item(k), &price, tone);
+        }
+
+        // Frame each equipped object independently of the first-person view.
+        let look = Look::equipped(a);
+        let glove = crate::wardrobe::GLOVES[a.glove as usize];
+        let skin = crate::wardrobe::SKINS[a.skin as usize];
+        l.rect(Rect::new(690., 147., 344., 227.), c(0x102535));
+        l.rect(Rect::new(690., 147., 344., 112.), c(0x172f42));
+        l.line(pt(812., 161.), pt(812., 246.), 1., c(RULE));
+        center(
             l,
             f,
-            OPEN,
-            "全部打开    O",
-            if a.packs == [0, 0] { TILE } else { MINT },
+            &format!("{}手套", glove.name),
+            751.,
+            177.,
+            17.,
+            0xffffff,
         );
+        l.text(f, KNIVES[a.blade as usize], 831., 177., 18., WHITE);
+        right(l, f, skin.name, 1010., 177., 15., MINT);
+        self.room
+            .stage
+            .detail(l, Rect::new(691., 186., 120., 68.), look, true, -0.28);
+        self.viewer
+            .studio
+            .sidearm(l, Rect::new(822., 185., 202., 69.), look);
+        action(KNIFE, "选择近战武器", PALE);
+        button(l, f, FIT, "外观搭配    F", MINT);
+
+        l.rect(Rect::new(690., 386., 344., 176.), c(0x102535));
+        l.text(f, "撤离带回", 710., 415., 18., WHITE);
+        for (i, label) in ["物资包", "稀有包"].into_iter().enumerate() {
+            let x = 710. + i as f32 * 157.;
+            l.text(f, label, x, 452., 16., c(DIM));
+            let n = a.packs[i].to_string();
+            let px = (90. * 36. / text_width(f, &n, 36)).min(24.);
+            right(
+                l,
+                f,
+                &n,
+                x + 143.,
+                453.,
+                px,
+                if i == 0 { PALE } else { SUN },
+            );
+        }
+        let available = a.packs != [0; 2];
+        let tone = if available { MINT } else { DIM };
+        outline(l, Rect::new(711., 493., 21., 17.), 1.5, tone);
+        l.line(pt(710., 498.), pt(733., 498.), 1.5, c(tone));
+        l.rect(Rect::new(719., 496., 5., 6.), c(tone));
+        if available {
+            button(l, f, OPEN, "全部打开    O", MINT);
+        } else {
+            let label = if controls::touch_screen() {
+                "全部打开"
+            } else {
+                "全部打开    O"
+            };
+            action(OPEN, label, DIM);
+        }
     }
     fn catalog(&self, l: &Layout, f: &Font, g: &Game) {
-        let a = &g.store;
+        let a = &g.store.library();
+        let bag = if self.defense {
+            a.defense_bag()
+        } else {
+            a.bag()
+        };
         let knife = self.section == BLADES;
         let start = self.index / SIZE * SIZE;
         let name = |i: usize| if knife { KNIVES[i] } else { GUNS[i].name };
         for i in 0..(self.len() - start).min(SIZE) {
             let item = start + i;
-            let id = if knife { item } else { gun_at(item) };
-            let r = line_item(i);
+            let id = if knife { item } else { FIELD_GUNS[item] };
+            let r = line_item(self.section, i);
             let active = item == self.index;
             let y = r.center().y;
             let on = if knife {
                 id == a.blade as usize
             } else {
-                let k = slot(id);
-                a.enabled[k]
-                    && a.selected[k] == id
-                    && (self.defense && FIELD_GUNS.contains(&id) || a.guns[id] > 0)
+                bag.guns[slot(id)] == Some(id)
             };
             let fill = if active {
-                0x235365
+                0x1a4250
             } else if r.contains(l.local(mouse_position().into())) {
                 0x1a4257
             } else {
@@ -619,13 +666,28 @@ impl Depot {
             if active {
                 l.rect(Rect::new(r.x, r.y, 4., r.h), c(MINT));
             }
+            if !knife {
+                plinth(l, Rect::new(r.x + 4., r.y, 168., r.h), active);
+            }
             self.viewer.list.inventory(l, self.section, item, a.skin);
-            l.text(f, name(id), r.x + 139., y + 6., 18., WHITE);
+            if knife {
+                l.text(f, name(id), r.x + 139., y + 6., 18., WHITE);
+            } else {
+                let category = match id {
+                    12 => "冲锋枪",
+                    31 => "狙击枪",
+                    _ => "步枪",
+                };
+                let x = r.x + 182.;
+                l.text(f, name(id), x, y - 3., 24., WHITE);
+                l.text(f, category, x, y + 23., 15., c(DIM));
+                right(l, f, ITEMS[slot(id)], r.x + r.w - 18., y + 23., 15., DIM);
+            }
             let label = if on {
                 "已选".into()
             } else if knife && a.owns(id) {
                 "已拥有".into()
-            } else if !knife && self.defense && FIELD_GUNS.contains(&id) {
+            } else if !knife && self.defense {
                 "免费借用".into()
             } else if !knife && a.guns[id] > 0 {
                 format!("库存 {}", a.guns[id])
@@ -639,9 +701,15 @@ impl Depot {
                 f,
                 &label,
                 r.x + r.w - 18.,
-                y + 6.,
+                y + if knife { 6. } else { -6. },
                 16.,
-                if on { MINT } else { SUN },
+                if on {
+                    MINT
+                } else if !knife && self.defense {
+                    PALE
+                } else {
+                    SUN
+                },
             );
         }
         if self.len() > SIZE {
@@ -671,13 +739,34 @@ impl Depot {
         } else {
             "01   通用弹"
         };
-        l.text(f, label, 847., 199., 17., c(MINT));
+        let compare = if knife {
+            None
+        } else {
+            bag.guns[slot(id)].filter(|&k| k != id)
+        };
+        if let Some(other) = compare {
+            right(
+                l,
+                f,
+                &format!("对比   {}", GUNS[other].name),
+                1009.,
+                200.,
+                17.,
+                DIM,
+            );
+        } else {
+            right(l, f, label, 1009., 200., 17., MINT);
+        }
         let accent = if knife {
             crate::wardrobe::SKINS[a.skin as usize].colors[0]
         } else {
-            GUNS[id].color
+            0xa3bbcf
         };
-        backdrop(l, Rect::new(494., 215., 539., 168.), accent);
+        if knife {
+            backdrop(l, Rect::new(494., 215., 539., 168.), accent);
+        } else {
+            plinth(l, Rect::new(494., 215., 539., 168.), true);
+        }
         self.viewer.studio.object(
             l,
             knife,
@@ -719,38 +808,57 @@ impl Depot {
             button(l, f, BUY, &buy, if a.owns(id) { MINT } else { SUN });
         } else {
             let gun = GUNS[id];
-            let power = if gun.pellets == 1 {
-                format!("{}", gun.damage)
-            } else {
-                format!("{} × {}", gun.damage, gun.pellets)
+            // Compare the same four live properties across the entire shelf.
+            let stats = |id: usize| {
+                let g = GUNS[id];
+                [
+                    g.mag as f32,
+                    g.damage,
+                    60. / g.interval,
+                    crate::armory::gun_pace(id),
+                ]
             };
+            let values = stats(id);
             for (i, (title, value)) in [
                 ("弹匣", gun.mag.to_string()),
-                ("伤害", power),
-                ("间隔", format!("{:.2} 秒", gun.interval)),
-                (
-                    "移速",
-                    format!("{:.0}%", crate::armory::gun_pace(id) * 100.),
-                ),
-                ("库存", a.guns[id].to_string()),
+                ("伤害", gun.damage.to_string()),
+                ("每分钟", format!("{:.0} 发", values[2])),
+                ("移速", format!("{:.0}%", values[3] * 100.)),
             ]
             .into_iter()
             .enumerate()
             {
-                let x = 522. + i as f32 * 99.;
-                l.text(f, title, x, 397., 15., c(DIM));
-                l.text(f, &value, x, 431., 21., WHITE);
+                let x = 522. + i as f32 * 125.;
+                let peak = FIELD_GUNS.iter().map(|&k| stats(k)[i]).fold(0., f32::max);
+                // Keep the same scale when switching slots. Compress the AWP outlier.
+                let bar = |v: f32| 108. * if i == 1 { (v / peak).sqrt() } else { v / peak };
+                l.text(f, title, x, 406., 15., c(DIM));
+                l.text(f, &value, x, 435., 21., WHITE);
+                l.rect(Rect::new(x, 448., 108., 4.), c(0x335367));
+                let width = bar(values[i]);
+                l.rect(Rect::new(x, 448., width, 4.), c(MINT));
+                if let Some(other) = compare {
+                    let old = bar(stats(other)[i]);
+                    if (width - old).abs() > 0.5 {
+                        let tone = if width > old { 0x92f8ba } else { 0xf5ae70 };
+                        l.rect(
+                            Rect::new(x + width.min(old), 448., (old - width).abs(), 4.),
+                            c(tone),
+                        );
+                        l.rect(Rect::new(x + old - 1., 445., 2., 10.), WHITE);
+                    }
+                }
             }
             button(
                 l,
                 f,
                 EQUIP,
-                if self.defense && FIELD_GUNS.contains(&id) {
+                if self.defense {
                     "守馆借用    E"
                 } else {
                     "装备库存    E"
                 },
-                if self.defense && FIELD_GUNS.contains(&id) || a.guns[id] > 0 {
+                if self.defense || a.guns[id] > 0 {
                     MINT
                 } else {
                     TILE
@@ -761,7 +869,47 @@ impl Depot {
             } else {
                 format!("购买并装备   {}", gun.price)
             };
-            button(l, f, BUY, &buy, SUN);
+            let can_buy = g.extraction_bank >= gun.price;
+            if self.defense || a.guns[id] > 0 {
+                let hot = BUY.contains(l.local(mouse_position().into()));
+                if hot {
+                    l.rect(BUY, c(TILE));
+                }
+                outline(l, BUY, 1., if hot { SUN } else { 0x547181 });
+                center(
+                    l,
+                    f,
+                    &buy,
+                    BUY.center().x,
+                    BUY.center().y + 6.,
+                    18.,
+                    if can_buy { SUN } else { DIM },
+                );
+            } else {
+                button(l, f, BUY, &buy, if can_buy { SUN } else { TILE });
+            }
+            l.text(
+                f,
+                &format!("库存 {} 把", a.guns[id]),
+                522.,
+                553.,
+                15.,
+                c(DIM),
+            );
+            let funds = if can_buy {
+                format!("购买后余额  {}", g.extraction_bank - gun.price)
+            } else {
+                format!("余额还差  {}", gun.price - g.extraction_bank)
+            };
+            right(
+                l,
+                f,
+                &funds,
+                1009.,
+                553.,
+                15.,
+                if can_buy { DIM } else { SUN },
+            );
         }
     }
 }
@@ -814,11 +962,14 @@ mod tests {
         click(&mut d, &mut g, BUY);
         assert_eq!(g.extraction_bank, 600);
         assert_eq!(g.store.guns[23], 1);
+        // The fourth row now takes the space previously used by page controls.
         click(&mut d, &mut g, NEXT);
-        assert_eq!(d.id(), 1);
+        assert_eq!(d.id(), 31);
         click(&mut d, &mut g, PREV);
+        assert_eq!(d.id(), 31);
+        d.act(&mut g, Vec2::ZERO, false, false, 0., |k| k == KeyCode::S);
         assert_eq!(d.id(), 23);
-        click(&mut d, &mut g, line_item(1));
+        click(&mut d, &mut g, line_item(FIREARMS, 1));
         assert_eq!(d.id(), 24);
         click(&mut d, &mut g, BUY);
         assert_eq!(g.extraction_bank, 600);
@@ -826,7 +977,7 @@ mod tests {
         click(&mut d, &mut g, NEXT);
         assert_eq!(d.id(), SIZE);
         click(&mut d, &mut g, PREV);
-        click(&mut d, &mut g, line_item(1));
+        click(&mut d, &mut g, line_item(BLADES, 1));
         click(&mut d, &mut g, BUY);
         assert_eq!(g.store.blade, 1);
         click(&mut d, &mut g, tab(0));
@@ -850,14 +1001,16 @@ mod tests {
         );
         let mut d = Depot::default();
         d.goto(FIREARMS);
-        assert_eq!(d.len(), GUNS.len());
+        assert_eq!(d.len(), FIELD_GUNS.len());
         let mut seen = [false; GUNS.len()];
         for row in 0..d.len() {
             d.item(row);
             assert!(!seen[d.id()]);
             seen[d.id()] = true;
         }
-        assert!(seen.into_iter().all(|present| present));
+        for (id, present) in seen.into_iter().enumerate() {
+            assert_eq!(present, FIELD_GUNS.contains(&id));
+        }
         for (i, id) in FIELD_GUNS.into_iter().enumerate() {
             d.item(i);
             assert_eq!(d.id(), id);
@@ -874,6 +1027,33 @@ mod tests {
         for i in 0..3 {
             assert!(!less(i).overlaps(&more(i)));
             assert!(!more(i).overlaps(&buy_item(i)));
+        }
+    }
+
+    #[test]
+    fn both_shops_only_cycle_the_field_shelf_even_after_opening_an_archived_slot() {
+        for defense in [false, true] {
+            let mut g = Game::default();
+            g.store.selected = [22, 32];
+            g.store.guns[22] = 3;
+            g.store.guns[32] = 5;
+            let before = g.store;
+            let mut d = Depot::new(defense);
+            for (slot, expected) in crate::armory::DEFAULT_GUNS.into_iter().enumerate() {
+                d.goto(0);
+                d.act(&mut g, switch(slot).center(), true, true, 0., |_| false);
+                assert_eq!(d.id(), expected);
+                for key in [KeyCode::PageDown, KeyCode::PageUp] {
+                    d.act(&mut g, Vec2::ZERO, false, false, 1., |k| k == key);
+                    assert_eq!(d.id(), expected);
+                }
+                for (row, id) in FIELD_GUNS.into_iter().enumerate() {
+                    let cursor = line_item(FIREARMS, row).center();
+                    d.act(&mut g, cursor, true, true, 0., |_| false);
+                    assert_eq!(d.id(), id);
+                }
+                assert_eq!(g.store, before);
+            }
         }
     }
 
@@ -900,7 +1080,14 @@ mod tests {
             d.goto(0);
             d.act(&mut g, switch(k).center(), true, true, 0., |_| false);
             assert_eq!(d.id(), g.store.selected[k]);
-            d.act(&mut g, line_item(i).center(), true, true, 0., |_| false);
+            d.act(
+                &mut g,
+                line_item(FIREARMS, i).center(),
+                true,
+                true,
+                0.,
+                |_| false,
+            );
             d.act(&mut g, EQUIP.center(), true, true, 0., |_| false);
             assert_eq!(g.store.selected[k], id);
             let before = g.store;

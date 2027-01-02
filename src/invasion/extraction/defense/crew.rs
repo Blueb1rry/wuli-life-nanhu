@@ -85,6 +85,19 @@ impl Sortie {
     pub(in crate::invasion) fn crew_reward(&mut self, id: u32, mut pos: Vec2, elite: bool) {
         let mut repaired = false;
         if let Some(d) = &mut self.defense {
+            // The supply bag slides off the sentry platform to the nearest
+            // open side. It cannot be buried inside a solid plinth.
+            if d.runners.iter().any(|r| r.id == id && r.perch > 0.) {
+                for distance in 1..=8 {
+                    if let Some(p) = (0..8)
+                        .map(|i| pos + Vec2::from_angle(i as f32 * PI * 0.25) * distance as f32)
+                        .find(|&p| d.field.footprints().all(|s| s.gap(p) > 0.7))
+                    {
+                        pos = p;
+                        break;
+                    }
+                }
+            }
             match d.runners.iter().find(|r| r.id == id).map(|r| r.crew) {
                 Some(Crew::Sapper { .. }) => repaired = d.repair_kit(pos),
                 Some(Crew::Drop { landing, .. }) => pos = landing,
@@ -111,6 +124,8 @@ impl Defense {
             let Some(r) = self.runners.iter_mut().rev().find(|r| {
                 r.lane == lane
                     && r.step < approach::JOIN
+                    && !r.airborne_cart()
+                    && !r.detour.off_route()
                     && matches!(r.crew, Crew::None)
                     && matches!(r.troop, Troop::Regular | Troop::Scout)
                     && actors.iter().any(|f| f.id == r.id && f.hp > 0.)
@@ -134,6 +149,7 @@ impl Defense {
                     continue;
                 };
                 let landing = path[step];
+                r.detour = Default::default();
                 r.step = step;
                 r.crew = Crew::Drop { age: 0., landing };
                 r.recoil = 0.;
@@ -195,6 +211,10 @@ impl Defense {
             let Some(r) = self.runners.iter_mut().find(|r| r.id == f.id) else {
                 continue;
             };
+            if r.airborne_cart() {
+                continue;
+            }
+            let factor = r.outgoing();
             match &mut r.crew {
                 Crew::Drop { age, landing } => {
                     // Once grounded, a gate or bus may move the actor. Let
@@ -230,7 +250,7 @@ impl Defense {
                         f.y = assault::vault_height(&self.towers, f.pos);
                         f.hop_phase = 0.;
                         if *clock < STRIKE && *clock + dt >= STRIKE {
-                            *impact = Some(p);
+                            *impact = Some((p, factor));
                             *blows -= 1;
                         }
                         *clock += dt;
@@ -251,7 +271,7 @@ impl Defense {
                             .iter()
                             .filter(|b| {
                                 b.p.distance_squared(f.pos) <= RANGE * RANGE
-                                    && (floor(b.p) - floor(f.pos)).abs() < 1.25
+                                    && (floor(b.p) + b.lift - f.origin().y).abs() < 1.25
                                     && hall::inside(b.p) == hall::inside(f.pos)
                             })
                             .min_by(|a, b| {
@@ -268,10 +288,10 @@ impl Defense {
             }
         }
         let damage = if self.wave >= 15 { 36. } else { 30. };
-        for p in blows.into_iter().flatten() {
+        for (p, factor) in blows.into_iter().flatten() {
             // A previous hit or a beam may already have removed this tower.
             // Keep spatial coordinates, never indices into the mutable list.
-            self.damage_works(p, 1.6, damage);
+            self.damage_works(p, 1.6, damage * factor);
         }
     }
 
@@ -461,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn landing_avoids_stacks_and_a_bus_can_send_the_fallen_runner_back() {
+    fn landing_avoids_stacks_and_a_shuttle_stop_does_not_teleport_the_runner() {
         let (mut d, mut actors) = wave();
         d.relaxed = true;
         for r in &d.runners {
@@ -480,8 +500,14 @@ mod tests {
         d.step_crew(&mut actors, FLIGHT);
         d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.);
         d.step_crew(&mut actors, 0.1);
-        assert_eq!(d.runners[0].step, 0);
-        assert!(actors[0].pos.distance(landing) > 80.);
+        assert_ne!(d.runners[0].step, 0);
+        assert!(actors[0].pos.distance(landing) < 0.001);
+        assert!(d.runners[0].crew.busy());
+        // An old saved school gate can still displace a landed unit.
+        d.towers.push(Tower::new(8, landing, 0.));
+        d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.);
+        d.step_crew(&mut actors, 0.1);
+        assert!(actors[0].pos.distance(landing) > 5.);
         assert!(!d.runners[0].crew.busy());
     }
 

@@ -18,6 +18,7 @@ fn timing(kind: u8) -> (f32, f32) {
 pub(super) struct Blade {
     pub(super) phase: f32,
     pub(super) duration: f32,
+    fence_contact: bool,
     heavy: bool,
     reverse: bool,
     sound: u8,
@@ -144,6 +145,7 @@ impl Raid {
             return;
         }
         if blade.duration <= 0. && self.firearm_cd <= 0. && (input.fire || input.ads) {
+            blade.fence_contact = false;
             blade.heavy = input.ads;
             blade.inspect = 0.;
             blade.phase = 0.;
@@ -206,7 +208,7 @@ impl Raid {
             if sweep.is_some() && contact.y < origin.y {
                 contact.y = (contact.y + 0.32 * frog.height()).min(origin.y);
             }
-            if (frog.floor() - self.player_h).abs() > 1.28
+            if (frog.origin().y - self.player_h).abs() > 1.28
                 || (contact.y - origin.y).abs() > 1.45
                 || self.rack().is_some_and(|s| {
                     !s.close_path_clear(self.player, frog.pos, self.mini_walls.as_ref())
@@ -254,6 +256,17 @@ impl Raid {
                 self.hit_sfx = self.hit_sfx.max(1);
                 self.spawn_hit_sparks(at, color, 4);
             }
+        }
+        // Sweep callbacks may span several frames. A cut can strike wood
+        // only once, and must hit the first solid along the blade.
+        if targets.is_empty()
+            && self.sortie.as_ref().is_some_and(|s| !s.blade.fence_contact)
+            && let Some(at) = self.hall_hit(origin, origin + self.aim_ray().1 * reach)
+            && self.strike_fence(at, 100.)
+        {
+            self.sortie.as_mut().unwrap().blade.fence_contact = true;
+            self.spawn_hit_sparks(at, 0xd89752, 7);
+            self.hitstop = self.hitstop.max(0.035);
         }
         if !targets.is_empty() {
             self.hitmarker_crit = false;

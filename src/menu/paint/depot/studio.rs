@@ -25,16 +25,16 @@ fn light(mesh: &mut Mesh, rot: Quat) {
         let n = rot * v.normal.truncate();
         let key = n.dot(vec3(-0.40, 0.67, 0.62));
         let rim = (1. - n.z.abs()).clamp(0., 1.).powi(3);
-        let lum = 0.78 + 0.39 * key.max(0.) + 0.13 * key.min(0.);
+        let lum = 0.82 + 0.48 * key.max(0.) + 0.13 * key.min(0.);
         // Match the hardware tags used by the first-person shader. The
         // studio lights are baked only when the thumbnail atlas changes.
         let specular = match (-v.uv.x).round() as i32 {
-            4 | 5 => 52. * n.dot(vec3(-0.21, 0.36, 0.91)).max(0.).powi(20) + 17. * rim,
+            4 | 5 => 64. * n.dot(vec3(-0.21, 0.36, 0.91)).max(0.).powi(20) + 17. * rim,
             8 => 32. * (0.35 + n.y).max(0.) + 23. * rim,
             _ => 0.,
         };
         for (k, col) in v.color[..3].iter_mut().enumerate() {
-            *col = (*col as f32 * lum + rim * [7., 12., 16.][k] + specular * [0.76, 0.91, 1.][k])
+            *col = (*col as f32 * lum + rim * [11., 17., 24.][k] + specular * [0.76, 0.91, 1.][k])
                 as u8;
         }
         if mesh.texture.is_none() {
@@ -136,7 +136,7 @@ impl Studio {
                         let id = page * SIZE + i;
                         let mesh = match section {
                             BLADES if id < KNIVES.len() => vfx::painted_blade(id as u8, skin),
-                            FIREARMS if id < GUNS.len() => vfx::studio_gun(gun_at(id)),
+                            FIREARMS if id < FIELD_GUNS.len() => vfx::studio_gun(FIELD_GUNS[id]),
                             _ => break,
                         };
                         let rot = Quat::from_rotation_z(0.12)
@@ -215,13 +215,36 @@ impl Studio {
     }
     pub(super) fn inventory(&self, l: &Layout, section: usize, id: usize, skin: u8) {
         let row = id % SIZE;
-        let r = line_item(row);
+        let r = line_item(section, row);
+        let width = if section == FIREARMS { 159. } else { 115. };
+        let height = width * 150. / 320.;
         let src = Rect::new(0., (SIZE - 1 - row) as f32 * 150., 320., 150.);
         blit(
             self.image(Photo::Inventory(section, id / SIZE, skin)),
             l,
-            Rect::new(r.x + 11., r.y + 6., 115., 54.),
+            Rect::new(r.x + 11., r.center().y - height * 0.5, width, height),
             Some(src),
+        );
+    }
+    // Use the same atlas as the firearm shelf. Inventory rows retain their
+    // display order even when an old warehouse uses other persistent IDs.
+    pub(super) fn slotted(&self, l: &Layout, r: Rect, id: usize, skin: u8) {
+        if let Some(row) = FIELD_GUNS.iter().position(|&gun| gun == id) {
+            let src = Rect::new(0., (SIZE - 1 - row) as f32 * 150., 320., 150.);
+            blit(
+                self.image(Photo::Inventory(FIREARMS, 0, skin)),
+                l,
+                r,
+                Some(src),
+            );
+        }
+    }
+    pub(super) fn sidearm(&self, l: &Layout, r: Rect, look: Look) {
+        blit(
+            self.image(Photo::Object(true, look.blade, look.skin, 0.)),
+            l,
+            r,
+            None,
         );
     }
     pub(super) fn worn(&self, l: &Layout, r: Rect, look: Look, frame: Option<u16>) {

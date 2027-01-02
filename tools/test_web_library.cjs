@@ -186,7 +186,8 @@ async function run(browser,origin,width,height) {
       await cdp.send('Input.dispatchTouchEvent',{type,touchPoints});
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     };
-    await page.touchscreen.tap(...point(88*scale,148*scale));await wait();
+    // Speed bumps now sit on the left of the third (front line) row.
+    await page.touchscreen.tap(...point(88*scale,308*scale));await wait();
     await shot('planning');
     await fingers('touchStart',contact(11,0));
     await fingers('touchMove',contact(11,.12));

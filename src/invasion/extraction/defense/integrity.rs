@@ -52,7 +52,13 @@ impl Defense {
         radius: f32,
         amount: f32,
     ) -> usize {
-        self.damage_if(amount, |b| b.p.distance_squared(center) <= radius * radius)
+        let origin = xyz(
+            center,
+            self.field.support(center).unwrap_or_else(|| floor(center)),
+        );
+        self.damage_if(amount, |b| {
+            xyz(b.p, floor(b.p) + b.lift).distance_squared(origin) <= radius * radius
+        })
     }
 
     pub(in crate::invasion::extraction) fn reset_beam(&mut self) {
@@ -80,7 +86,7 @@ impl Defense {
         })
     }
 
-    fn damage_if(&mut self, amount: f32, hit: impl Fn(&mut Tower) -> bool) -> usize {
+    pub(super) fn damage_if(&mut self, amount: f32, hit: impl Fn(&mut Tower) -> bool) -> usize {
         if !amount.is_finite() || amount <= 0. {
             return 0;
         }

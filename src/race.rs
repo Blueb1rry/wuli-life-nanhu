@@ -1251,12 +1251,7 @@ impl Game {
         self.say("已结束飞车挑战".into());
     }
     /// Race input: throttle and steering never reach the walking controller.
-    pub(crate) fn tick_race(&mut self, dt: f32, scene: &Scene, input: &controls::Controls) {
-        self.props.step(dt);
-        self.time += dt;
-        self.ttl -= dt;
-        self.nearby_solids(scene);
-        self.suspension.drive = Vec2::ZERO;
+    pub(crate) fn drive_keys(&mut self, input: &controls::Controls) -> (f32, f32, bool) {
         let down = |k: KeyCode| input.down(k);
         // A held accelerator must not cancel the service brake on a second finger.
         let throttle = down(KeyCode::W) || down(KeyCode::Up);
@@ -1280,6 +1275,15 @@ impl Game {
             steer
         };
         let brake = down(KeyCode::Space);
+        (gas, steer, brake)
+    }
+    pub(crate) fn tick_race(&mut self, dt: f32, scene: &Scene, input: &controls::Controls) {
+        self.props.step(dt);
+        self.time += dt;
+        self.ttl -= dt;
+        self.nearby_solids(scene);
+        self.suspension.drive = Vec2::ZERO;
+        let (gas, steer, brake) = self.drive_keys(input);
         if is_key_pressed(KeyCode::Backspace) {
             self.stop_race();
             return;
