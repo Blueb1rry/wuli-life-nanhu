@@ -60,36 +60,44 @@ impl Depot {
         }
     }
     fn horizon(&self, l: &Layout) {
-        // In-game panorama, eight views from a single point on Boxue Plaza.
-        let sky = self.scene.get_or_init(|| {
-            Texture2D::from_file_with_format(
-                include_bytes!("../../../../assets/plaza.png"),
-                Some(ImageFormat::Png),
-            )
-        });
-        let h = sky.height();
-        let w = sky.width();
-        let scale = (l.h / h).max(l.w / w);
-        let mut src = self.pan * w;
+        // Two independently loaded halves keep the original 2688px panorama
+        // on WebGL devices with a 2048px texture limit. Each side has a
+        // one-texel gutter from its neighbour for seamless linear filtering.
+        const TILES: [&[u8]; 2] = [
+            include_bytes!("../../../../assets/plaza-0.webp"),
+            include_bytes!("../../../../assets/plaza-1.webp"),
+        ];
+        let (tile, h) = (1344., 480.);
+        let scale = (l.h / h).max(l.w / (2. * tile));
+        let start = self.pan * (2. * tile);
+        let mut index = usize::from(start >= tile);
+        let mut src = start - index as f32 * tile;
         let mut x = 0.;
-        for _ in 0..2 {
-            let span = (w - src).min((l.w - x) / scale);
+        // A wide frame can span the tail, the opposite tile and the head.
+        for _ in 0..3 {
+            let span = (tile - src).min((l.w - x) / scale);
             if span <= 0. {
                 break;
             }
+            let sky = self.scene[index].get_or_init(|| {
+                let image = crate::packed::texture(TILES[index]);
+                image.set_filter(FilterMode::Linear);
+                image
+            });
             draw_texture_ex(
                 sky,
                 x,
                 (l.h - h * scale) / 2.,
                 WHITE,
                 DrawTextureParams {
-                    source: Some(Rect::new(src, 0., span, h)),
+                    source: Some(Rect::new(src + 1., 0., span, h)),
                     dest_size: Some(pt(span * scale, h * scale)),
                     ..Default::default()
                 },
             );
             x += span * scale;
             src = 0.;
+            index ^= 1;
         }
         draw_rectangle(0., 0., l.w, l.h, Color::new(0.025, 0.085, 0.15, 0.32));
     }

@@ -139,7 +139,10 @@ impl Cache {
                 break;
             }
             let (x, z) = (i % WIDTH, i / WIDTH);
-            for nz in z.saturating_sub(1)..=(z + 1).min(ROWS - 1) {
+            let start_row = z.saturating_sub(1);
+            let rows = &preferred[start_row..=(z + 1).min(ROWS - 1)];
+            for (offset, &target_x) in rows.iter().enumerate() {
+                let nz = start_row + offset;
                 for nx in x.saturating_sub(1)..=(x + 1).min(WIDTH - 1) {
                     let next = nz * WIDTH + nx;
                     if self.cells[next] == WALL || next == i {
@@ -151,7 +154,7 @@ impl Cache {
                     {
                         continue;
                     }
-                    let drift = ((point(next).x - preferred[nz]).abs() * 0.65) as u32;
+                    let drift = ((point(next).x - target_x).abs() * 0.65) as u32;
                     let total =
                         cost + if diagonal { 14 } else { 10 } + u32::from(self.cells[next]) + drift;
                     if total < costs[next] {

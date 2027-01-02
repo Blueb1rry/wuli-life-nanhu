@@ -136,7 +136,7 @@ pub(in crate::menu) struct Depot {
     defense: bool,
     viewer: Viewer,
     portrait: portrait::Portrait,
-    scene: std::cell::OnceCell<Texture2D>,
+    scene: [std::cell::OnceCell<Texture2D>; 2],
     cursor: Option<Vec2>,
     blade_preview: bool,
     pan: f32,

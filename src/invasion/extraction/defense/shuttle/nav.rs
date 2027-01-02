@@ -45,6 +45,17 @@ fn neighbors(i: usize) -> impl Iterator<Item = usize> {
         .filter(move |&j| j < COUNT && (j % WIDTH).abs_diff(i % WIDTH) <= 1)
 }
 
+// Allocate BFS work storage only for a blocked route. All cars on one
+// grid reuse it sequentially. No previous route survives a search.
+#[derive(Default)]
+pub(super) struct Search {
+    goals: Vec<(usize, f32)>,
+    prev: Vec<u16>,
+    penalty: Vec<f32>,
+    queue: Vec<u16>,
+    path: Vec<Vec2>,
+}
+
 impl Nav {
     pub(super) fn rebuild(&mut self, field: &field::Field, towers: &[Tower]) {
         // Speed strips are driveable. Upper-deck towers sit on cover already
@@ -204,14 +215,34 @@ impl Nav {
             && from.distance_squared(point(self.stop(self.labels[index(from)], p))) <= 0.9 * 0.9
     }
 
-    pub(super) fn route(&self, from: Vec2, targets: &[Vec2]) -> Vec<Vec2> {
+    #[cfg(test)]
+    fn route(&self, from: Vec2, targets: &[Vec2]) -> Vec<Vec2> {
+        let mut route = Vec::new();
+        self.route_into(from, targets, &mut Search::default(), &mut route);
+        route
+    }
+    pub(super) fn route_into(
+        &self,
+        from: Vec2,
+        targets: &[Vec2],
+        search: &mut Search,
+        route: &mut Vec<Vec2>,
+    ) {
+        route.clear();
         if targets.is_empty() || !self.passable(from) {
-            return Vec::new();
+            return;
         }
         // Check the nearest estimated pickup first. A visible destination
         // needs no grid search. Penalise long relays across a wall or stairs.
         let start = index(from);
-        let mut goals = Vec::with_capacity(targets.len());
+        let Search {
+            goals,
+            prev,
+            penalty,
+            queue,
+            path,
+        } = search;
+        goals.clear();
         let mut best = f32::INFINITY;
         let mut end = start;
         for &p in targets {
@@ -229,19 +260,23 @@ impl Nav {
             }
         }
         if goals.is_empty() {
-            return Vec::new();
+            return;
         }
         if self.clear(from, point(end)) {
-            return vec![point(end)];
+            route.push(point(end));
+            return;
         }
         // A single breadth-first search for all destinations. Stop as soon
         // as every remaining path already costs more than a known pickup.
-        let mut prev = vec![NONE; COUNT];
-        let mut penalty = vec![f32::INFINITY; COUNT];
-        for (i, relay) in goals {
+        prev.clear();
+        prev.resize(COUNT, NONE);
+        penalty.clear();
+        penalty.resize(COUNT, f32::INFINITY);
+        for &(i, relay) in goals.iter() {
             penalty[i] = penalty[i].min(relay);
         }
-        let mut queue = Vec::with_capacity(COUNT);
+        queue.clear();
+        queue.reserve(COUNT);
         queue.push(start as u16);
         prev[start] = start as u16;
         best = f32::INFINITY;
@@ -268,12 +303,11 @@ impl Nav {
         }
         // Pull the path taut, only skipping corners visible to the full
         // vehicle. A manual driver can release control between cell centres.
-        let mut path = Vec::new();
+        path.clear();
         while end != start {
             path.push(point(end));
             end = prev[end] as usize;
         }
-        let mut route = Vec::new();
         let mut at = from;
         if path.last().is_some_and(|&p| !self.clear(at, p)) {
             at = point(start);
@@ -290,7 +324,6 @@ impl Nav {
             route.push(next);
             at = next;
         }
-        route
     }
 }
 
@@ -298,6 +331,25 @@ impl Nav {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reused_routes_match_cold_search_for_mixed_pickups_and_grid_changes() {
+        let mut nav = Nav::default();
+        let mut search = Search::default();
+        let mut route = Vec::new();
+        for level in 0..3 {
+            let field = field::Field::layout(level);
+            nav.rebuild(&field, &[]);
+            let start = nav.nearest(pt(0., -176.));
+            let stair = library::CENTER + pt(library::NORTH_STAIR_X, -library::STAIR_END);
+            let mut goals = vec![stair, pt(40., -121.)];
+            for _ in 0..3 {
+                nav.route_into(start, &goals, &mut search, &mut route);
+                assert_eq!(route, nav.route(start, &goals));
+                goals.pop();
+            }
+        }
+        assert!(search.queue.capacity() >= COUNT);
+    }
     #[test]
     fn reaches_stair_approaches_and_keeps_the_whole_bus_clear() {
         for id in 0..3 {

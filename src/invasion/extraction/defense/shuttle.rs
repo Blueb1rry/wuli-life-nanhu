@@ -8,6 +8,11 @@ pub(super) use impact::Motion;
 #[derive(Default)]
 pub(super) struct Fleet {
     nav: nav::Nav,
+    // Reuse the per-wave working sets across frames and all returning cars.
+    search: nav::Search,
+    targets: Vec<Vec2>,
+    active: std::collections::HashSet<u32>,
+    prey: Vec<(u32, Vec2)>,
     cars: Vec<Cart>,
     sites: usize,
     driver: Option<usize>,
@@ -84,15 +89,7 @@ impl Fleet {
             .min_by(|(_, a), (_, b)| a.p.distance_squared(p).total_cmp(&b.p.distance_squared(p)))
             .map(|(i, _)| i)
     }
-    fn tick(
-        &mut self,
-        dt: f32,
-        loot: &[Loot],
-        mut prey: Vec<(u32, Vec2)>,
-        boost: u8,
-        field: &field::Field,
-        towers: &[Tower],
-    ) {
+    fn tick(&mut self, dt: f32, loot: &[Loot], boost: u8, field: &field::Field, towers: &[Tower]) {
         if self.cars.is_empty() {
             return;
         }
@@ -117,11 +114,14 @@ impl Fleet {
                 }
             }
         }
-        let mut targets: Vec<_> = loot
-            .iter()
-            .filter(|l| l.kind != Kind::Supply)
-            .map(|l| l.pos)
-            .collect();
+        let targets = &mut self.targets;
+        targets.clear();
+        targets.extend(
+            loot.iter()
+                .filter(|l| l.kind != Kind::Supply)
+                .map(|l| l.pos),
+        );
+        let prey = &mut self.prey;
         for (i, c) in self.cars.iter_mut().enumerate() {
             if self.driver == Some(i) {
                 continue;
@@ -184,11 +184,13 @@ impl Fleet {
                 // Empty shuttles prefer the road home if it connects, but never
                 // stop at the grid edge, or get stranded by a closed defense line.
                 c.cooldown = 0.45;
-                c.path = self.nav.route(c.p, &[c.home]);
+                self.nav
+                    .route_into(c.p, &[c.home], &mut self.search, &mut c.path);
                 if !c.path.last().is_some_and(|&p| {
                     self.nav.connected_pickup(p, c.home) && p.distance_squared(c.home) < 1.
                 }) {
-                    c.path = vec![c.home];
+                    c.path.clear();
+                    c.path.push(c.home);
                 }
                 c.path.reverse();
             }
@@ -237,30 +239,32 @@ impl Raid {
             if d.fleet.cars.is_empty() {
                 return;
             }
-            let prey = if d.loot_time <= 0. && !d.runners.is_empty() {
-                let active: std::collections::HashSet<_> = d
-                    .runners
-                    .iter()
-                    .filter(|r| {
-                        r.mass() < 3.
-                            && r.hold_factor() > 0.
-                            && r.perch == 0.
-                            && !r.crew.busy()
-                            && !r.airborne_cart()
-                            && r.impulse.immune <= 0.
-                    })
-                    .map(|r| r.id)
-                    .collect();
-                self.mini_frogs
-                    .iter()
-                    .filter(|f| f.hp > 0. && !f.elite && f.y < 1.25 && active.contains(&f.id))
-                    .map(|f| (f.id, f.pos))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            d.fleet
-                .tick(dt, &s.loot, prey, d.bonuses[5], &d.field, &d.towers);
+            let active = &mut d.fleet.active;
+            let prey = &mut d.fleet.prey;
+            active.clear();
+            prey.clear();
+            if d.loot_time <= 0. && !d.runners.is_empty() {
+                active.extend(
+                    d.runners
+                        .iter()
+                        .filter(|r| {
+                            r.mass() < 3.
+                                && r.hold_factor() > 0.
+                                && r.perch == 0.
+                                && !r.crew.busy()
+                                && !r.airborne_cart()
+                                && r.impulse.immune <= 0.
+                        })
+                        .map(|r| r.id),
+                );
+                prey.extend(
+                    self.mini_frogs
+                        .iter()
+                        .filter(|f| f.hp > 0. && !f.elite && f.y < 1.25 && active.contains(&f.id))
+                        .map(|f| (f.id, f.pos)),
+                );
+            }
+            d.fleet.tick(dt, &s.loot, d.bonuses[5], &d.field, &d.towers);
         }
     }
     pub(crate) fn shuttle_boarding(&self) -> Option<(Vec2, f32)> {

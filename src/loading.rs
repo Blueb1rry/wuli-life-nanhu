@@ -141,14 +141,14 @@ fn load_cover(theme: LoadTheme) -> Texture2D {
         #[cfg(target_arch = "wasm32")]
         LoadTheme::Campus => return Texture2D::empty(),
         #[cfg(target_arch = "wasm32")]
-        LoadTheme::Extraction => include_bytes!("../assets/loading_cover.png"),
+        LoadTheme::Extraction => include_bytes!("../assets/loading_cover.webp"),
         #[cfg(not(target_arch = "wasm32"))]
         LoadTheme::Campus | LoadTheme::Extraction => {
-            include_bytes!("../assets/loading_cover_campus.png")
+            include_bytes!("../assets/loading_cover_campus.webp")
         }
-        LoadTheme::Invasion => include_bytes!("../assets/loading_cover.png"),
+        LoadTheme::Invasion => include_bytes!("../assets/loading_cover.webp"),
     };
-    let tex = Texture2D::from_file_with_format(bytes, Some(ImageFormat::Png));
+    let tex = crate::packed::texture(bytes);
     tex.set_filter(FilterMode::Linear);
     tex
 }
