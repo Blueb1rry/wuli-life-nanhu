@@ -325,7 +325,7 @@ struct Game {
     practice_spot: usize,
     garden_stop: usize,
     pursuit: Option<incident::Pursuit>,
-    // A fresh defense or race never needs a pedestrian simulation.
+    // A fresh library sortie or race never needs a pedestrian simulation.
     crowd: std::cell::LazyCell<incident::Crowd>,
     thrown: Option<incident::Throw>,
     attack_yaw: f32,
@@ -510,7 +510,8 @@ impl Game {
     // Course crossings, the counselor and the garrison belong to their modes.
     // The daily crowd, staff, courier and moving traffic share this one gate.
     fn campus_npcs(&self) -> bool {
-        !self.race.active && !self.raid.defending()
+        // A sortie covers extraction and defense, unlike the original invasion.
+        !self.race.active && !self.raid.extracting()
     }
 
     fn reset_round(&mut self, trial: bool) {
@@ -2099,8 +2100,6 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
     }
     if g.campus_npcs() {
         life::staff(s, cam);
-    }
-    if g.campus_npcs() && !g.raid.extracting() {
         #[cfg(local_guest)]
         if let Some(visitor) = &g.guest {
             visitor.draw(s, cam, g.time);

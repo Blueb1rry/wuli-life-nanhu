@@ -658,7 +658,7 @@ impl Game {
             }
         }
         active.push(player);
-        // Empty lanes must not fall back to synthetic poses during a defense.
+        // Empty lanes must not fall back to synthetic poses during a library sortie.
         let populated = self.campus_npcs();
         if populated {
             if self.traffic.lanes.is_empty() {
@@ -996,13 +996,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn library_defense_clears_npcs_but_keeps_racks_and_restores_traffic_on_exit() {
+    fn check_library_isolation(enter: fn(&mut Game)) {
         let scene = Scene::stage();
         let mut g = facing_car();
         simulate(&mut g, &scene, 0.05, Vec2::ZERO);
         assert_eq!(g.traffic.lanes.len(), LANES);
-        g.deploy_defense(0);
+        assert!(std::cell::LazyCell::get(&g.crowd).is_some());
+
+        enter(&mut g);
         assert_no_daily_actors(&mut g, &scene);
         g.p = Body::lane(FIRST_CAR, g.time).p;
         g.h = 0.;
@@ -1026,12 +1027,21 @@ mod tests {
         assert!(!g.traffic_room(false, None));
         g.leave_extraction();
         assert!(g.campus_npcs());
-        g.start_extraction();
-        assert!(g.campus_npcs());
         g.p = Body::lane(FIRST_CAR, g.time).p;
         assert!(!g.traffic_room(false, None));
         simulate(&mut g, &scene, 0.05, Vec2::ZERO);
         assert_eq!(g.traffic.lanes.len(), LANES);
+        assert!(std::cell::LazyCell::get(&g.crowd).is_some());
+    }
+
+    #[test]
+    fn library_defense_clears_npcs_but_keeps_racks_and_restores_traffic_on_exit() {
+        check_library_isolation(|g| g.deploy_defense(0));
+    }
+
+    #[test]
+    fn library_extraction_clears_npcs_but_keeps_racks_and_restores_traffic_on_exit() {
+        check_library_isolation(Game::start_extraction);
     }
 
     #[test]
