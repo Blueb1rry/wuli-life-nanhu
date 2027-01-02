@@ -1167,7 +1167,18 @@ impl Game {
         {
             return None;
         }
-        if (self.h - traversal::surface_height(self.p, 99.)).abs() > 0.42 {
+        let on_ground = (self.h - traversal::surface_height(self.p, 99.)).abs() <= 0.42;
+        let shared_bike = || {
+            if on_ground && self.current_vehicle().is_none() && !self.running() {
+                return self.traffic.nearest(self.p).map(Service::SharedBike);
+            }
+            None
+        };
+        // A library sortie can borrow a bike but cannot use an empty counter.
+        if self.raid.extracting() {
+            return shared_bike();
+        }
+        if !on_ground {
             return zhiyuan_hall::at_counter(self);
         }
         if let Some(activity) = self.activity_service() {
@@ -1199,10 +1210,7 @@ impl Game {
                 return Some(Service::Shop(i));
             }
         }
-        if self.current_vehicle().is_none() && !self.running() {
-            return self.traffic.nearest(self.p).map(Service::SharedBike);
-        }
-        None
+        shared_bike()
     }
     fn unavailable(&self, svc: Service) -> Option<String> {
         match svc {
@@ -1663,6 +1671,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn library_sorties_disable_daily_counters_until_exit() {
+        let mut g = Game::default();
+        let counter = PLACES[PARCELS[0]].center - Vec2::Y * 2.;
+        for defense in [false, true] {
+            if defense {
+                g.deploy_defense(0);
+            } else {
+                g.start_extraction();
+            }
+            g.p = counter;
+            g.h = traversal::surface_height(counter, 99.);
+            assert_eq!(g.nearby(), None);
+            g.interact();
+            assert_eq!(g.parcels, 0);
+            g.leave_extraction();
+            g.p = counter;
+            g.h = traversal::surface_height(counter, 99.);
+            assert_eq!(g.nearby(), Some(Service::Parcel(0)));
+        }
+    }
+
     #[test]
     fn campus_bikes_work_after_spawn_in_each_mode() {
         let scene = world();
