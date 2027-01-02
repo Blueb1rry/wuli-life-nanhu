@@ -99,64 +99,85 @@ fn flank_status(d: &Defense, actors: &[MiniFrog]) -> [Flank; 2] {
     status
 }
 
-fn flank_hud(ui: &Hud<'_>, d: &Defense, actors: &[MiniFrog], alive: usize, width: f32) {
-    let next = d.next_flank(alive);
-    let cell = (width - 6.) * 0.5;
-    for (lane, state) in flank_status(d, actors).into_iter().enumerate() {
-        let side = if lane == 0 { "西路" } else { "东路" };
-        let (label, color) = match state {
-            Flank::Clear => (
-                if d.pending > 0 {
-                    "等待来袭"
-                } else {
-                    "已清除"
-                },
-                MUTED,
-            ),
-            Flank::Incoming => ("来袭", PAPER),
-            Flank::Stairs => ("楼梯", SUN),
-            Flank::Landing => ("北门平台", SUN),
-            Flank::Door => ("抵达北门", CORAL),
-            Flank::Inside => ("已进馆", CORAL),
-        };
-        let text = match next {
-            Some((side_id, seconds)) if side_id == lane && state == Flank::Clear => {
-                format!("{side}  {seconds} 秒后出发")
-            }
-            _ => format!("{side}  ·  {label}"),
-        };
-        let x = (ui.layout.w - width) * 0.5 + lane as f32 * (cell + 6.);
-        let danger = state >= Flank::Door;
-        ui.tile(
-            x,
-            75.,
-            cell,
-            33.,
-            5.,
-            tint(if danger { 0x5a222b } else { INK }, 0.94),
-        );
-        // The nearest threat advances along five segments toward the door.
-        let segment = (cell - 16.) / 5.;
-        for step in 0..5 {
-            let lit = step < state as usize;
-            let ink = if !lit {
-                0x435e72
-            } else if state == Flank::Incoming {
-                ICE
+// Fixed north-up overview. Cover both the Boxue arch and the reading room,
+// even when the driver takes a shuttle outside the arena.
+fn radar_point(p: Vec2) -> Vec2 {
+    vec2((p.x + 80.) / 160., (p.y + 301.) / 338.).clamp(Vec2::ZERO, Vec2::ONE)
+}
+fn radar(ui: &Hud<'_>, r: &Raid, d: &Defense, forward: Vec2, alive: usize) -> (f32, f32) {
+    let l = ui.layout;
+    let k = l.k;
+    let h = ((l.h - 320.) * 0.66).clamp(112., 213.);
+    let w = (h * 0.82).max(148.);
+    let pos = |p: Vec2| pt(28., 28.) + radar_point(p) * pt(w - 20., h - 20.);
+    panel(ui, 18., 18., w, h + 53.);
+    ui.tile(23., 23., w - 10., h - 10., 4., c(0x152d40));
+    let area = |a: Vec2, b: Vec2, color: u32| {
+        let p = pos(a);
+        let span = pos(b) - p;
+        ui.tile(p.x, p.y, span.x, span.y, 0., c(color));
+    };
+    area(pt(-64., -287.), pt(64., -215.), 0x30495c);
+    area(pt(-46., -277.), pt(46., -205.), 0x14293c);
+    area(pt(-50., -209.), pt(50., -66.), 0x203e50);
+    for side in [-1., 1.] {
+        let x = side * 60.;
+        area(pt(x - 7., -194.), pt(x + 7., -80.), 0x255053);
+    }
+    area(
+        CENTER + pt(-56., -library::APRON),
+        CENTER + pt(56., 26.),
+        0x345369,
+    );
+    let status = flank_status(d, &r.mini_frogs);
+    for (lane, state) in status.into_iter().enumerate() {
+        let x = CENTER.x
+            + if lane == 0 {
+                -NORTH_STAIR_X
             } else {
-                color
+                NORTH_STAIR_X
             };
+        let stair = pos(pt(x, CENTER.y - STAIR_END));
+        for i in 0..3 {
             ui.tile(
-                x + 9. + step as f32 * segment,
-                102.,
-                segment - 2.,
-                3.,
-                1.,
-                c(ink),
+                stair.x - 6.,
+                stair.y + i as f32 * 2.6,
+                12.,
+                1.5,
+                0.,
+                c(if state >= Flank::Stairs { SUN } else { SKY }),
             );
         }
-        ui.center(&text, x + cell * 0.5, 95., 15., color, cell - 15.);
     }
+    let gate = pos(CENTER + pt(0., -library::DOOR));
+    ui.tile(gate.x - 13., gate.y - 1., 26., 3., 0., c(MINT));
+    for wall in d.field.footprints() {
+        let p = pos(wall.p);
+        ui.tile(p.x - 2., p.y - 1., 4., 2., 0., tint(PAPER, 0.26));
+    }
+    if let Some((lane, seconds)) = d.next_flank(alive) {
+        let p = pos(pt(if lane == 0 { -54. } else { 54. }, -253.));
+        ui.center(&format!("{seconds}s"), p.x, p.y + 4., 13., SUN, 36.);
+    }
+    for f in r.mini_frogs.iter().filter(|f| f.hp > 0.) {
+        let p = pos(f.pos) * k;
+        let (radius, tone) = match d.troop(f.id) {
+            Troop::Boss => (5., SUN),
+            Troop::Sniper => (3.5, VIOLET),
+            _ => (3., 0xff5867),
+        };
+        draw_circle(p.x, p.y, (radius + 1.) * k, c(INK));
+        draw_circle(p.x, p.y, radius * k, c(tone));
+        if hall::inside(f.pos) || d.troop(f.id) == Troop::Boss {
+            draw_circle_lines(p.x, p.y, (radius + 2.) * k, k, c(PAPER));
+        }
+    }
+    let p = pos(r.player) * k;
+    let v = forward.normalize_or(Vec2::NEG_Y) * k;
+    let wing = v.perp() * 5.;
+    draw_circle(p.x, p.y, 7. * k, tint(INK, 0.8));
+    draw_triangle(p + v * 9., p - v * 5. + wing, p - v * 5. - wing, c(MINT));
+    (w, h)
 }
 
 pub(super) fn target(r: &Raid, d: &Defense) -> Target {
@@ -198,29 +219,10 @@ pub(super) fn target(r: &Raid, d: &Defense) -> Target {
         .min_by(|a, b| priority(a.pos).total_cmp(&priority(b.pos)))
     {
         let mut mark = Target::frog(f.pos);
-        let center = if f.pos.y < -90. { 0. } else { CENTER.x };
         mark.name = if hall::inside(f.pos) {
             "馆内奶蛙"
-        } else if d.wave == 1 {
-            "广场奶蛙"
-        } else if d.lane(f.id).map_or(f.pos.x < center, |lane| lane == 0) {
-            match d.troop(f.id) {
-                Troop::Regular => "西路来袭",
-                Troop::Scout => "西路先锋",
-                Troop::Heavy => "西路重装",
-                Troop::Medic => "西路医护",
-                Troop::Sniper => "西路狙击",
-                Troop::Boss => "西路首领",
-            }
         } else {
-            match d.troop(f.id) {
-                Troop::Regular => "东路来袭",
-                Troop::Scout => "东路先锋",
-                Troop::Heavy => "东路重装",
-                Troop::Medic => "东路医护",
-                Troop::Sniper => "东路狙击",
-                Troop::Boss => "东路首领",
-            }
+            "广场奶蛙"
         };
         return mark;
     }
@@ -234,7 +236,14 @@ pub(super) fn panel_height(wave: u32) -> f32 {
     if wave > 1 { 101. } else { 75. }
 }
 
-pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense, cart_prompt: bool) {
+pub(super) fn hud(
+    r: &Raid,
+    ui: &Hud<'_>,
+    run: &Sortie,
+    d: &Defense,
+    cart_prompt: bool,
+    forward: Vec2,
+) {
     let l = ui.layout;
     let mid = l.w * 0.5;
     let hp = d.hp.clamp(0., 100.);
@@ -248,29 +257,27 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense, cart_prompt
     let alive = r.mini_frogs.iter().filter(|f| f.hp > 0.).count();
     let preparing = d.break_time > 0.;
     let wave = d.wave;
-    panel(ui, 18., 18., 222., 84.);
-    ui.tile(31., 59., 194., 1., 0., tint(SKY, 0.22));
-    ui.icon(Mark::Book, 32., 31., 22., color);
-    ui.line(
-        if d.counter {
-            "反攻主楼"
-        } else if d.loot_time > 0. {
-            "本波已守住"
-        } else if wave == 1 {
-            "空降夺馆"
-        } else {
-            "守卫图书馆"
-        },
-        pt(61., 49.),
-        18.,
-        PAPER,
-        100.,
-        false,
+    let (w, h) = radar(ui, r, d, forward, alive);
+    let label = if d.counter {
+        "反攻主楼"
+    } else if d.loot_time > 0. {
+        "本波已守住"
+    } else if wave == 1 {
+        "空降夺馆"
+    } else {
+        "守卫图书馆"
+    };
+    ui.line(label, pt(29., h + 36.), 15., PAPER, w - 81., false);
+    ui.center(&format!("第 {wave} 波"), w - 21., h + 36., 14., color, 62.);
+    quarters(ui, 29., h + 48., w - 68., hp / 100., color);
+    ui.center(
+        &format!("{:.0}%", hp.ceil()),
+        w - 13.,
+        h + 57.,
+        14.,
+        color,
+        42.,
     );
-    ui.center(&format!("第 {wave} 波"), 193., 49., 16., color, 72.);
-    ui.line("控制", pt(33., 82.), 15., MUTED, 32., false);
-    quarters(ui, 72., 71., 99., hp / 100., color);
-    ui.center(&format!("{:.0}%", hp.ceil()), 200., 82., 16., color, 50.);
     let right = l.w - 198.;
     panel(ui, right, 18., 180., panel_height(wave));
     ui.tile(right + 13., 55., 154., 1., 0., tint(SKY, 0.22));
@@ -388,8 +395,6 @@ pub(super) fn hud(r: &Raid, ui: &Hud<'_>, run: &Sortie, d: &Defense, cart_prompt
         };
         ui.tile(mid - width * 0.5, 75., width, 31., 8., tint(NIGHT, 0.85));
         ui.center(tip, mid, 96., 15., PAPER, width - 16.);
-    } else {
-        flank_hud(ui, d, &r.mini_frogs, alive, width);
     }
     if d.wave > 1 && d.speaker() > 0 && !cart_prompt {
         let in_range = r.mini_frogs.iter().any(|f| f.hp > 0. && f.pos.y > -160.);
@@ -489,6 +494,16 @@ pub(super) fn map(r: &Raid, mid: Vec2, k: f32, d: &Defense, loot: &[Loot]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radar_keeps_arch_stairs_and_library_in_order() {
+        let spawn = radar_point(approach::spawn(0, 0));
+        let west = radar_point(CENTER + pt(-NORTH_STAIR_X, -STAIR_END));
+        let east = radar_point(CENTER + pt(NORTH_STAIR_X, -STAIR_END));
+        assert!(spawn.y > 0. && spawn.y < west.y && west.x < east.x);
+        assert!(east.y < radar_point(approach::GOAL).y);
+        assert_eq!(radar_point(pt(-900., 800.)), Vec2::Y);
+    }
 
     #[test]
     fn side_alerts_follow_stairs_platform_entrance_and_hall_in_each_direction() {
