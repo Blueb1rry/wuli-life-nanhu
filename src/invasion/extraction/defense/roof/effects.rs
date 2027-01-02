@@ -45,7 +45,7 @@ impl Roof {
     pub(in crate::invasion::extraction::defense) fn draw(&self, s: &mut Scene, t: f32) {
         if let Some(c) = self.cast.filter(|c| c.elapsed < c.duration) {
             let u = c.elapsed / c.duration;
-            let p = xyz(c.target, floor(c.target) + 0.12);
+            let p = xyz(c.target, floor(c.target) + self.target_lift + 0.12);
             match c.skill {
                 Skill::Ball => {
                     let center = PALMS - Vec3::Y * (2. * (1. - u));
@@ -67,8 +67,8 @@ impl Roof {
             }
         }
         if let Some((p, age)) = self.ball {
-            let pos = Self::ball_pos(p, age);
-            let center = xyz(p, floor(p) + 0.14);
+            let pos = self.ball_pos(p, age);
+            let center = xyz(p, floor(p) + self.target_lift + 0.14);
             ring(s, center, BLAST, t, 0xffb531);
             assault::band(
                 s,
@@ -87,7 +87,7 @@ impl Roof {
             for i in 0..5 {
                 let (y, x) = (i as f32 * TAU / 5. + age * 5.).sin_cos();
                 let offset = vec3(x, y, 0.) * 1.2;
-                let tail = Self::ball_pos(p, (age - 0.18).max(0.));
+                let tail = self.ball_pos(p, (age - 0.18).max(0.));
                 bolt(s, pos + offset, tail + offset * 0.4, 0.11, 0xffc33e);
             }
         }
@@ -106,13 +106,17 @@ impl Roof {
             s.ball(b.end, Vec3::splat(0.65), 0xff9b25);
         }
         if let Some((p, left)) = self.puddle {
-            let center = xyz(p, floor(p) + 0.09);
+            let center = xyz(p, floor(p) + self.puddle_lift + 0.09);
             ring(s, center, BLAST, t, 0xffc833);
             for i in 0..17 {
                 let (x, z) = (i as f32 * 2.4).sin_cos();
                 let q = p + pt(x, z) * (i as f32).sqrt() * 1.6;
                 let size = left.min(1.) * (1.5 + 0.25 * (t * 5. + x).sin());
-                s.ball(xyz(q, floor(q) + 0.035), vec3(size, 0.055, size), 0xffd25c);
+                s.ball(
+                    xyz(q, floor(q) + self.puddle_lift + 0.035),
+                    vec3(size, 0.055, size),
+                    0xffd25c,
+                );
             }
         }
         if self.landed > 0. {

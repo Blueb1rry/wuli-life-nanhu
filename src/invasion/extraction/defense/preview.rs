@@ -45,10 +45,23 @@ impl Game {
         time: Option<f32>,
     ) -> Camera3D {
         self.deploy_defense(if idx == 11 { 0 } else { 2 });
+        // Keep captures reproducible across processes, including roof clips.
+        self.raid
+            .sortie
+            .as_mut()
+            .unwrap()
+            .defense
+            .as_mut()
+            .unwrap()
+            .field = field::Field::layout(0);
         self.step_insertion(0., scene, true);
         self.map = idx == 7;
         let center = library::CENTER;
         let (p, yaw, pitch) = match idx {
+            34 => (pt(-6., -142.), -2.65, -0.20),
+            35 => (pt(-13.6, -125.9), 0.20, 0.19),
+            36 | 38..=40 => (pt(0., -174.), PI, 0.04),
+            37 => (pt(-6., -142.), -2.65, -0.20),
             0 => (self.p, self.yaw, -0.033),
             1 => (center + pt(0.5, -32.), PI, 0.034),
             2 => (center + pt(2.3, -24.), PI + 0.24, 0.023),
@@ -80,7 +93,17 @@ impl Game {
             _ => (center + pt(-2., -21.), 0.21, 0.025),
         };
         self.p = p;
-        self.h = floor(p);
+        self.h = self
+            .raid
+            .sortie
+            .as_ref()
+            .unwrap()
+            .defense
+            .as_ref()
+            .unwrap()
+            .field
+            .support(p)
+            .unwrap_or_else(|| floor(p));
         self.yaw = yaw;
         self.face = yaw;
         self.head_pitch = pitch - 0.06;
@@ -96,7 +119,55 @@ impl Game {
             r.mini_frogs.retain(|f| hall::inside(f.pos));
             d.visited = true;
         }
-        if (28..=33).contains(&idx) {
+        if idx == 41 || idx == 42 || (44..48).contains(&idx) {
+            r.mini_frogs.clear();
+            d.towers.push(Tower::new(9, pt(0., -174.), 0.));
+            d.launch();
+            d.visited = true;
+            if idx >= 44 {
+                let z = [-148.2, -146.1, -144.3, -147.0][idx - 44];
+                let pos = pt(0., z);
+                r.place_shuttle_photo(pos, 0.);
+                self.motion.grounded = true;
+                if idx == 47 {
+                    self.p = pos;
+                    self.h = floor(pos);
+                    assert!(self.shuttle_drive(0.01, true, 1., 0., false));
+                    self.raid.player_in_vehicle = true;
+                    return self.sortie_camera(scene);
+                }
+                self.p = pt(-6., -149.);
+                self.h = floor(self.p);
+                self.yaw = 2.05;
+                let mut cam = self.sortie_camera(scene);
+                cam.position = vec3(-6., 2.48, -149.4);
+                cam.target = vec3(0., 1.09, -145.95);
+                cam.fovy = 0.77;
+                return cam;
+            }
+            let seat = d.fleet.start_position().unwrap();
+            self.p = seat + pt(-1., 0.);
+            self.h = floor(self.p);
+            self.motion.grounded = true;
+            if idx == 41 {
+                self.p = seat + pt(-5., 5.);
+                self.yaw = PI * 0.25;
+                self.head_pitch = 0.14;
+            } else {
+                assert!(self.shuttle_drive(0.05, true, 1., 0., false));
+                for _ in 0..48 {
+                    self.shuttle_drive(1. / 60., false, 1., 0.10, false);
+                }
+                self.raid.player_in_vehicle = true;
+            }
+            return self.sortie_camera(scene);
+        }
+        if idx == 34 || idx == 35 {
+            for _ in 0..145 {
+                r.advance_defense(1. / 60., None, 80);
+                r.time += 1. / 60.;
+            }
+        } else if (28..=33).contains(&idx) {
             r.mini_frogs.clear();
             d.visited = true;
             d.wave = [4, 4, 16, 16, 17, 18][idx - 28];
@@ -133,7 +204,7 @@ impl Game {
                     f.yaw = 0.;
                 }
                 d.towers.push(Tower::new(1, p + pt(4., -9.), 0.));
-                d.towers.push(Tower::new(10, p + pt(-4., -12.), 0.));
+                d.towers.push(Tower::new(0, p + pt(-4., -12.), 0.));
             }
             d.command_step(if idx == 26 { 5. } else { 0.1 }, &mut r.mini_frogs);
             if idx == 23 {
@@ -218,6 +289,50 @@ impl Game {
                 d.place(kind, pt(x, z), PI);
             }
             d.plan.timer = 0.;
+            if idx == 36 || idx == 37 {
+                d.cash += 14000;
+                d.plan.center = pt(0., -126.);
+                d.plan.altitude = 123.;
+                d.place(1, pt(-14., -126.), PI);
+                d.place(1, pt(14., -124.5), PI);
+                d.place(5, pt(-6., -127.), PI);
+                d.place(5, pt(4., -126.), PI);
+                d.plan.timer = 0.;
+                if idx == 37 {
+                    d.launch();
+                }
+            }
+            if (38..=40).contains(&idx) {
+                d.cash += 25000;
+                d.plan.center = pt(0., -126.);
+                d.plan.altitude = 137.;
+                d.command(plan::Action::Kind(5));
+                let grid = r.mini_walls.as_ref();
+                if idx == 40 {
+                    d.command(plan::Action::BikeMode(row::Mode::Segment));
+                    d.preview_row(pt(-35., -142.), grid, p, true);
+                    d.preview_row(pt(35., -103.), grid, p, true);
+                } else {
+                    d.preview_row(pt(0., -141.), grid, p, true);
+                    if idx == 39 {
+                        d.build_row(grid, p);
+                    }
+                }
+            }
+            if idx == 43 {
+                d.cash = 373500;
+                d.plan.center = pt(0., -126.);
+                d.plan.altitude = 137.;
+                d.towers.clear();
+                for i in 0..114 {
+                    d.towers.push(Tower::new(
+                        [1, 1, 2, 3, 4, 0][i / 19],
+                        pt((i % 10) as f32 * 3. - 14., (i / 10) as f32 * 4. - 145.),
+                        PI,
+                    ));
+                }
+                d.plan.selected = Some(50);
+            }
             if idx == 27 {
                 d.wave = 20;
                 d.cleared = 20;

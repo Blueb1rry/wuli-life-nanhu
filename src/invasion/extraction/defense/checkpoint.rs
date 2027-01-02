@@ -18,6 +18,8 @@ struct SavedTower {
     level: u8,
     #[serde(default, skip_serializing_if = "untouched")]
     wear: f32,
+    #[serde(default, skip_serializing_if = "untouched")]
+    lift: f32,
 }
 
 fn untouched(wear: &f32) -> bool {
@@ -26,6 +28,24 @@ fn untouched(wear: &f32) -> bool {
 
 fn unspent(sunk: &u64) -> bool {
     *sunk == 0
+}
+
+// The v1 reader denies unknown keys inside a checkpoint and its towers,
+// but ignores extra fields on the containing archive. Keep one atomic save:
+// v1 gets the same towers on the ground, newer builds reattach this layer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plaza {
+    revision: u64,
+    field: field::Field,
+    lifts: Vec<f32>,
+}
+
+fn read_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<field::Field>, D::Error> {
+    // Missing is a legacy checkpoint. A present but null field is malformed.
+    field::Field::deserialize(d).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +68,12 @@ struct Checkpoint {
     roof_out: f32,
     #[serde(default, skip_serializing_if = "untouched")]
     roof_stagger: f32,
+    #[serde(
+        default,
+        deserialize_with = "read_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    field: Option<field::Field>,
     towers: Vec<SavedTower>,
     bonuses: [u8; 9],
     surge: Option<usize>,
@@ -160,14 +186,27 @@ impl Checkpoint {
                 }
             }
         }
+        if self.field.as_ref().is_some_and(|f| !f.valid()) {
+            return false;
+        }
         for t in &self.towers {
             if t.kind >= works::COST.len()
                 || !(1..=3 + self.bonuses[8]).contains(&t.level)
                 || !(0. ..Tower::capacity(t.level)).contains(&t.wear)
                 || !t.yaw.is_finite()
+                || !t.lift.is_finite()
+                || t.lift < 0.
                 || !in_world(t.pos)
             {
                 return false;
+            }
+            if t.lift > 0. {
+                let mut b = Tower::new(t.kind, t.pos.into(), t.yaw);
+                b.lift = t.lift;
+                b.level = t.level;
+                if !self.field.as_ref().is_some_and(|f| b.supported(f)) {
+                    return false;
+                }
             }
         }
         // Each wave offers one card. Spent grant cards count even though
@@ -206,6 +245,60 @@ impl Checkpoint {
 }
 
 impl Game {
+    pub(crate) fn split_guard_checkpoint(
+        data: &str,
+        revision: u64,
+    ) -> Option<(String, Option<String>)> {
+        let mut save = Checkpoint::read(data)?;
+        let Some(field) = save.field.take() else {
+            return Some((data.to_owned(), None));
+        };
+        if field.revision == 0 {
+            return Some((serde_json::to_string(&save).ok()?, None));
+        }
+        let plaza = Plaza {
+            revision,
+            field,
+            lifts: save
+                .towers
+                .iter_mut()
+                .map(|t| std::mem::take(&mut t.lift))
+                .collect(),
+        };
+        Some((
+            serde_json::to_string(&save).ok()?,
+            Some(serde_json::to_string(&plaza).ok()?),
+        ))
+    }
+
+    pub(crate) fn join_guard_checkpoint(
+        data: &mut String,
+        plaza: Option<&str>,
+        revision: u64,
+    ) -> Option<bool> {
+        let mut save = Checkpoint::read(data)?;
+        let Some(raw) = plaza else {
+            // Upgrade the earlier inline format via the normal locked writer.
+            return Some(save.field.is_some());
+        };
+        let layer: Plaza = serde_json::from_str(raw).ok()?;
+        if save.field.is_some()
+            || layer.revision != revision
+            || layer.lifts.len() != save.towers.len()
+        {
+            return None;
+        }
+        save.field = Some(layer.field);
+        for (tower, lift) in save.towers.iter_mut().zip(layer.lifts) {
+            tower.lift = lift;
+        }
+        if !save.valid() {
+            return None;
+        }
+        *data = serde_json::to_string(&save).ok()?;
+        Some(false)
+    }
+
     pub(crate) fn checkpoint_info(data: &str) -> Option<(u32, bool)> {
         let save = Checkpoint::read(data)?;
         Some((save.wave, save.relaxed))
@@ -229,6 +322,7 @@ impl Game {
             sunk: d.sunk,
             roof_out: d.roof.out,
             roof_stagger: d.roof.stagger,
+            field: Some(d.field.clone()),
             towers: d
                 .towers
                 .iter()
@@ -238,6 +332,7 @@ impl Game {
                     yaw: t.yaw,
                     level: t.level,
                     wear: t.wear,
+                    lift: t.lift,
                 })
                 .collect(),
             bonuses: d.bonuses,
@@ -353,6 +448,7 @@ impl Game {
         d.sunk = save.sunk;
         d.roof.out = save.roof_out;
         d.roof.stagger = save.roof_stagger;
+        d.field = save.field.unwrap_or_default();
         d.bonuses = save.bonuses;
         d.surge = save.surge;
         d.extra = save.extra;
@@ -363,6 +459,7 @@ impl Game {
                 let mut tower = Tower::new(t.kind, t.pos.into(), t.yaw);
                 tower.level = t.level;
                 tower.wear = t.wear;
+                tower.lift = t.lift;
                 tower
             })
             .collect();
@@ -643,6 +740,70 @@ mod tests {
         }
     }
 
+    impl Game {
+        pub(crate) fn elevated_guard_fixture() -> String {
+            let mut g = planning_game();
+            let d = plan(&mut g);
+            d.field = field::Field::layout(0);
+            let p = d.field.panels().next().unwrap().1.unwrap();
+            d.place(1, p, 0.);
+            d.towers[0].level = 2;
+            d.towers[0].wear = 12.;
+            d.towers.push(Tower::new(9, pt(-22., -130.), PI));
+            assert!(d.field.move_panel(1, None));
+            g.defense_snapshot().unwrap()
+        }
+    }
+
+    #[test]
+    fn crossed_or_unsupported_plaza_layers_cannot_restore_a_checkpoint() {
+        let raw = Game::elevated_guard_fixture();
+        let (base, layer) = Game::split_guard_checkpoint(&raw, 22).unwrap();
+        let layer = layer.unwrap();
+        let mut bad = serde_json::from_str::<Plaza>(&layer).unwrap();
+        bad.lifts[0] += 1.;
+        let floating = serde_json::to_string(&bad).unwrap();
+        bad.lifts.pop();
+        let short = serde_json::to_string(&bad).unwrap();
+        for (revision, ext) in [(23, &layer), (22, &floating), (22, &short)] {
+            let mut unchanged = base.clone();
+            assert!(Game::join_guard_checkpoint(&mut unchanged, Some(ext), revision).is_none());
+            assert_eq!(unchanged, base);
+        }
+        let mut inline = raw.clone();
+        assert!(Game::join_guard_checkpoint(&mut inline, Some(&layer), 22).is_none());
+    }
+
+    #[test]
+    fn deck_height_and_removed_cover_persist_without_lifting_legacy_towers() {
+        let mut g = planning_game();
+        let d = plan(&mut g);
+        d.field = field::Field::layout(0);
+        let p = d.field.panels().next().unwrap().1.unwrap();
+        let top = d.field.support(p).unwrap();
+        d.place(1, p, 0.);
+        assert!(d.field.move_panel(1, None));
+        let raw = g.defense_snapshot().unwrap();
+        let mut next = Game::default();
+        assert!(next.resume_defense(&raw));
+        let d = plan(&mut next);
+        assert_eq!(d.towers[0].lift, top - floor(p));
+        assert_eq!(d.field.panels().nth(1), Some((1, None)));
+        let mut bad = Checkpoint::read(&raw).unwrap();
+        bad.towers[0].lift += 1.;
+        assert!(!bad.valid());
+        bad.towers[0].lift -= 1.;
+        assert!(bad.field.as_mut().unwrap().move_panel(0, None));
+        assert!(!bad.valid());
+        let mut old: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        old.as_object_mut().unwrap().remove("field");
+        old["towers"][0].as_object_mut().unwrap().remove("lift");
+        assert!(next.resume_defense(&old.to_string()));
+        let d = plan(&mut next);
+        assert_eq!(d.towers[0].lift, 0.);
+        assert!(d.field.panels().next().is_none());
+    }
+
     #[test]
     fn tower_damage_survives_resume_without_replaying_repairs() {
         let mut g = planning_game();
@@ -677,6 +838,34 @@ mod tests {
         d.command(plan::Action::Sell);
         assert_eq!((d.sunk, d.cash), (570, 1350));
         assert_eq!(d.net(2000), 1430);
+    }
+
+    #[test]
+    fn retired_facilities_resume_with_their_original_ids_and_refund_once() {
+        let mut g = planning_game();
+        let d = plan(&mut g);
+        d.plan.choices = None;
+        let ids = [6, 8, 10];
+        for k in ids {
+            d.towers.push(Tower::new(k, pt(-22., -130.), PI));
+        }
+        let raw = g.defense_snapshot().unwrap();
+        let mut next = Game::default();
+        assert!(next.resume_defense(&raw));
+        let d = plan(&mut next);
+        let mut cash = d.cash;
+        for k in ids {
+            assert_eq!(d.towers[0].kind, k);
+            d.plan.selected = Some(0);
+            d.plan.kind = k;
+            d.command(plan::Action::Sell);
+            d.command(plan::Action::Sell);
+            assert_ne!(d.plan.kind, k);
+            cash += works::COST[k];
+            assert_eq!(d.cash, cash);
+        }
+        let sold = next.defense_snapshot().unwrap();
+        assert!(Checkpoint::read(&sold).unwrap().towers.is_empty());
     }
 
     #[test]

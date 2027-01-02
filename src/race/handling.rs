@@ -1,4 +1,4 @@
-//! Race-only, metres and seconds. Body yaw and ground velocity evolve separately.
+//! Circuit and library shuttle, metres and seconds. Body yaw and ground velocity evolve separately.
 use super::*;
 
 #[derive(Default)]
@@ -15,8 +15,16 @@ fn approach(x: f32, target: f32, rate: f32, dt: f32) -> f32 {
     target + (x - target) * (-rate * dt).exp()
 }
 
+impl Race {
+    pub(crate) fn reset_handling(&mut self) {
+        self.chassis = Default::default();
+        self.steer = 0.;
+        self.reverse_delay = 0.;
+    }
+}
 impl Game {
-    pub(super) fn drive_race(&mut self, dt: f32, gas: f32, steer: f32, handbrake: bool) {
+    pub(crate) fn drive_race(&mut self, dt: f32, gas: f32, steer: f32, handbrake: bool) {
+        let shuttle = self.raid.driving_cart();
         let r = &mut self.race;
         let c = &mut r.chassis;
         let speed = self.velocity.length();
@@ -25,7 +33,7 @@ impl Game {
         let side = self.velocity.dot(forward.perp());
         let reverse = along < -0.05;
         let sign = if reverse { -1. } else { 1. };
-        let hot = r.boost > 0.;
+        let hot = !shuttle && r.boost > 0.;
         if gas >= 0. || handbrake {
             r.reverse_delay = 0.;
         } else if along > 0.15 {
@@ -90,7 +98,9 @@ impl Game {
         } else if handbrake {
             (0., 8.3 + (9. - speed).max(0.) * 1.35)
         } else if gas < 0. {
-            (8., 7.5)
+            if shuttle { (5., 5.) } else { (8., 7.5) }
+        } else if shuttle && power {
+            (14., 8.5 - 0.3 * speed.min(14.))
         } else if power {
             let top = if hot { NITRO_TOP } else { BASE_TOP };
             (

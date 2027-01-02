@@ -57,6 +57,7 @@ pub(super) struct Lighting {
     pub sun: [f32; 4],
     pub thermal: f32,
     pub car_contact: [f32; 4],
+    pub shuttle_eye: f32,
 }
 
 // A mirror samples only Leaves. In particular it must never bind its own
@@ -690,6 +691,7 @@ mod tests {
                 "Sun" => std::mem::offset_of!(Lighting, sun),
                 "Thermal" => std::mem::offset_of!(Lighting, thermal),
                 "CarContact" => std::mem::offset_of!(Lighting, car_contact),
+                "ShuttleEye" => std::mem::offset_of!(Lighting, shuttle_eye),
                 other => panic!("unmapped uniform {other}"),
             };
             assert_eq!(offset, expected, "{}", u.name);

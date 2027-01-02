@@ -129,6 +129,12 @@ impl Hop {
         self.origin += pivot - self.rot * pivot;
         self.origin.y -= self.size.y * 0.29 * angle.sin().powi(2);
     }
+    // The shuttle's impact axis is in world space, independent of facing.
+    pub(super) fn roll(&mut self, rotation: Quat) {
+        let pivot = Vec3::Y * self.size.y;
+        self.rot = rotation * self.rot;
+        self.origin += pivot - self.rot * pivot;
+    }
     fn point(&self, p: Vec3) -> Vec3 {
         self.origin + self.rot * (self.size * p)
     }

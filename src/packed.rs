@@ -146,6 +146,14 @@ fn original_rgba_planes_are_exact() {
     // SHA-256 over RGBA8 before lossless encoding, including fully transparent pixels.
     let textures: &[(&[u8], &str)] = &[
         (
+            include_bytes!("../assets/loading_cover.webp"),
+            "ec01b24b10b545babdef5279261b5a75d8b025bbfd74e97d3650287489b59a58",
+        ),
+        (
+            include_bytes!("../assets/loading_cover_campus.webp"),
+            "968f5fc8f407ad1ba6e8b8afffecc0fa85f109d32c6b28676b3ab8788d35b7a0",
+        ),
+        (
             include_bytes!("../assets/fx_rune_circle.webp"),
             "d0c94e35645b9618df16bc45bd4e6c1f418ddf1de73d1cfa5770c63a8b63fc96",
         ),
@@ -222,4 +230,27 @@ fn original_rgba_planes_are_exact() {
         let pixels = decode_texture(bytes);
         assert_eq!(crate::update::sha256_bytes(&pixels), expected);
     }
+}
+
+#[test]
+fn plaza_panorama_is_lossless_and_wraps() {
+    let tiles = [
+        decode_texture(include_bytes!("../assets/plaza-0.webp")),
+        decode_texture(include_bytes!("../assets/plaza-1.webp")),
+    ];
+    let mut pixels = Vec::with_capacity(2688 * 480 * 4);
+    for y in 0..480 {
+        for (i, tile) in tiles.iter().enumerate() {
+            assert_eq!(tile.dimensions(), (1346, 480));
+            let other = &tiles[i ^ 1];
+            assert_eq!(tile.get_pixel(0, y), other.get_pixel(1344, y));
+            assert_eq!(tile.get_pixel(1345, y), other.get_pixel(1, y));
+            let start = (y as usize * 1346 + 1) * 4;
+            pixels.extend_from_slice(&tile.as_raw()[start..start + 1344 * 4]);
+        }
+    }
+    assert_eq!(
+        crate::update::sha256_bytes(&pixels),
+        "cc7d67093a066448af53ad672f518320b714bfc6eaefb8ebf90e05d2a050f322"
+    );
 }

@@ -8,6 +8,7 @@ pub(super) use depot::Depot;
 const SUN: u32 = 0xffcf68;
 const NAVY: u32 = 0x092438;
 const PALE: u32 = 0xdcecf1;
+const ICE: u32 = 0x81f2ea;
 const LIBRARY_TITLE: &str = "图书馆攻防";
 const MINT: u32 = 0x79f1c6;
 
@@ -1084,8 +1085,8 @@ impl Menu {
                 Mission::Extract => (11, "E"),
             };
             let selected = mission == self.mission;
-            let ink = if selected { c(MINT) } else { c(PALE) };
-            l.rect(r, c(if selected { 0x13434b } else { 0x122e43 }));
+            let ink = if selected { c(ICE) } else { c(PALE) };
+            l.rect(r, c(if selected { 0x103f51 } else { 0x0c2235 }));
             if selected {
                 l.rect(Rect::new(r.x, r.y + r.h - 3., r.w, 3.), ink);
             }
@@ -1111,7 +1112,7 @@ impl Menu {
         let touch = controls::touch_screen();
         l.rect(
             Rect::new(0., 224., 486., 305.),
-            Color::new(0.03, 0.13, 0.2, 0.94),
+            overlay::tint(0x061b2d, 0.94),
         );
         let orders = match mission {
             Mission::Defend => [
@@ -1146,8 +1147,8 @@ impl Menu {
             ] {
                 let rect = pace_button(relaxed);
                 let active = self.relaxed == relaxed;
-                let ink = if active { c(MINT) } else { c(PALE) };
-                l.rect(rect, c(if active { 0x15504f } else { 0x1b374e }));
+                let ink = if active { c(ICE) } else { c(PALE) };
+                l.rect(rect, c(if active { 0x145064 } else { 0x163046 }));
                 if active {
                     l.rect(Rect::new(rect.x, rect.y, 4., rect.h), ink);
                 }
@@ -1164,11 +1165,11 @@ impl Menu {
                 }
             }
             let plan = if self.relaxed {
-                "先夺馆，再轮流守两路。每波预告哪边先来。"
+                "先从北门夺馆，再轮流守两路。每波有预告。"
             } else {
-                "先夺馆，再同时守两路。每五波迎战首领。"
+                "先从北门夺馆，再守东西两路。每五波迎战首领。"
             };
-            l.text(font, plan, 24., 308., 16., WHITE);
+            l.fit(font, plan, pt(24., 308.), 17., 438., WHITE);
         } else {
             for (i, (label, order)) in orders.into_iter().enumerate() {
                 let y = 253. + i as f32 * if guide { 36. } else { 27. };
@@ -1190,14 +1191,14 @@ impl Menu {
                 0xffb78d,
             )
         } else if defense && !guide {
-            ("捡包 20 秒，整备存档入仓。与搜打撤共用余额。", MINT)
+            ("每波留 20 秒拾包。整备时存档，收益进共用仓库。", ICE)
         } else if defense {
             ("无需搜集物资，失败也保留装备和已得奖励。", MINT)
         } else {
             ("撤离可带回物资，失败会损失带入的装备，刀保留。", 0xffb78d)
         };
         let divider = if guide { 385. } else { 353. };
-        l.text(font, policy, 24., divider - 16., 16., c(ink));
+        l.fit(font, policy, pt(24., divider - 16.), 16., 438., c(ink));
         l.line(pt(24., divider), pt(460., divider), 1., c(0x426075));
         let instructions = if touch {
             [
@@ -1207,7 +1208,7 @@ impl Menu {
             ]
         } else {
             [
-                "WASD 移动   Shift 跑   C/Ctrl 蹲   左键开火   按住右键瞄准",
+                "WASD 移动   Shift 跑   C/Ctrl 蹲   左键开火   右键瞄准",
                 "1 主武器   2 狙击   3 刀   F 检视   R 换弹   H 急救   F1 视角",
                 "轻按空格跳跃，前进时按住空格翻越矮障碍。",
             ]
@@ -1220,7 +1221,7 @@ impl Menu {
             } else {
                 g.lb.defense_best
             };
-            l.rect(resume, c(if active { MINT } else { 0x172f41 }));
+            l.rect(resume, c(if active { ICE } else { 0x142e42 }));
             let text = if let Some(w) = g.guard.wave.filter(|_| active) {
                 format!(
                     "继续守馆  ·  {} {} 波{}",
@@ -1241,7 +1242,8 @@ impl Menu {
                 236.,
                 c(if active { NAVY } else { PALE }),
             );
-            l.rect(scores, c(0x26455b));
+            l.rect(scores, c(0x203e53));
+            l.icon(6, 327., scores.center().y, c(SUN));
             l.text(
                 font,
                 match (self.relaxed, touch) {
@@ -1250,7 +1252,7 @@ impl Menu {
                     (false, true) => "标准守馆榜",
                     (false, false) => "标准榜    L",
                 },
-                331.,
+                349.,
                 396.,
                 18.,
                 c(SUN),
@@ -1262,7 +1264,7 @@ impl Menu {
                 } else {
                     375. + i as f32 * 22.
                 };
-                l.text(font, line, 24., y, 16., WHITE);
+                l.fit(font, line, pt(24., y), 16., 438., WHITE);
             }
         }
         if guide {
@@ -1296,16 +1298,19 @@ impl Menu {
                 None,
             );
             self.button(l, font, 2, "返回", None);
+            let store = g.store.library();
             let bag = if defense {
-                g.store.defense_bag()
+                store.defense_bag()
             } else {
-                g.store.bag()
+                store.bag()
             };
+            let carried = store.bag().guns;
+            let knife = crate::armory::KNIVES[bag.blade as usize];
             let gun = |i: usize| {
                 let Some(id) = bag.guns[i] else {
                     return "空位".to_owned();
                 };
-                let prefix = if defense && g.store.bag().guns[i] != Some(id) {
+                let prefix = if defense && carried[i] != Some(id) {
                     "借用 "
                 } else {
                     ""
@@ -1316,32 +1321,138 @@ impl Menu {
                     bag.supplies[i]
                 )
             };
-            l.rect(
-                Rect::new(0., 613., 486., 36.),
-                Color::new(0.025, 0.11, 0.17, 0.91),
-            );
-            let summary = format!(
-                "{}   /   {}   /   {}    急救 ×{}    余额 {}",
-                gun(0),
-                gun(1),
-                crate::armory::KNIVES[bag.blade as usize],
-                bag.supplies[2],
-                g.extraction_bank
-            );
-            let summary = if bag.guns == [None, None] {
-                format!(
-                    "仅带刀出发   /   {}    缺枪或弹药可按 B 补充",
-                    crate::armory::KNIVES[bag.blade as usize]
-                )
+            // Leave the library entrance visible. Wide screens get a separate
+            // loadout on the right; smaller ones use the strip under the buttons.
+            let right = l.local(pt(l.w, 0.)).x - 32.;
+            if right >= 870. {
+                let x = right - 322.;
+                l.rect(
+                    Rect::new(x, 403., 322., 201.),
+                    overlay::tint(0x071c30, 0.94),
+                );
+                l.rect(Rect::new(x, 403., 322., 3.), c(ICE));
+                l.icon(7, x + 26., 430., c(ICE));
+                l.text(font, "出发装备", x + 47., 437., 19., WHITE);
+                l.fit(
+                    font,
+                    &format!("余额  {}", g.extraction_bank),
+                    pt(x + 176., 437.),
+                    17.,
+                    134.,
+                    c(SUN),
+                );
+                for (i, id) in bag.guns.into_iter().enumerate() {
+                    let y = 480. + i as f32 * 52.;
+                    l.line(
+                        pt(x + 16., y - 26.),
+                        pt(right - 16., y - 26.),
+                        1.,
+                        c(0x35536a),
+                    );
+                    if let Some(id) = id {
+                        Self::weapon_profile(l, x + 16., y, id);
+                    }
+                    l.fit(
+                        font,
+                        &gun(i),
+                        pt(x + 148., y + 6.),
+                        17.,
+                        160.,
+                        c(if id.is_some() { PALE } else { 0x99b5c8 }),
+                    );
+                }
+                l.rect(Rect::new(x, 558., 322., 46.), c(0x14374a));
+                l.text(font, knife, x + 18., 588., 18., c(ICE));
+                let status = if bag.guns == [None, None] {
+                    "仅带刀出发   "
+                } else {
+                    ""
+                };
+                l.fit(
+                    font,
+                    &format!("{status}急救 ×{}", bag.supplies[2]),
+                    pt(x + 146., 588.),
+                    16.,
+                    162.,
+                    c(PALE),
+                );
             } else {
-                summary
-            };
-            let px = (453. * 36. / text_width(font, &summary, 36)).min(16.);
-            l.text(font, &summary, 14., 637., px, c(0xa7efdc));
+                l.rect(Rect::new(0., 613., 486., 36.), overlay::tint(NAVY, 0.95));
+                let summary = if bag.guns == [None, None] {
+                    format!("仅带刀出发    {knife}    仓库可补充枪弹")
+                } else {
+                    format!("{}    /    {}    /    {knife}", gun(0), gun(1))
+                };
+                l.fit(font, &summary, pt(12., 637.), 16., 285., c(ICE));
+                l.fit(
+                    font,
+                    &format!("急救 ×{}   余额 {}", bag.supplies[2], g.extraction_bank),
+                    pt(305., 637.),
+                    16.,
+                    170.,
+                    c(SUN),
+                );
+            }
+        }
+    }
+
+    // Vector silhouettes avoid a second render target on the mission screen.
+    fn weapon_profile(l: &Layout, x: f32, y: f32, id: usize) {
+        let ink = c(0xc7e6ed);
+        let body = |u: f32, v: f32, w: f32, h: f32| l.rect(Rect::new(x + u, y + v, w, h), ink);
+        let stroke = |u: f32, v: f32, a: f32, b: f32, w: f32| {
+            l.line(pt(x + u, y + v), pt(x + a, y + b), w, ink)
+        };
+        match id {
+            31 => {
+                body(1., -3., 115., 3.);
+                body(115., -4., 7., 5.);
+                body(6., -6., 71., 9.);
+                body(1., -6., 9., 14.);
+                stroke(9., 6., 24., 0., 4.);
+                stroke(27., 1., 23., 11., 6.);
+                body(41., 2., 11., 7.);
+                body(37., -10., 20., 5.);
+                body(25., -13., 38., 4.);
+                body(24., -14., 7., 6.);
+                body(58., -15., 10., 8.);
+                stroke(67., 1., 75., 13., 2.);
+            }
+            12 => {
+                body(12., -4., 92., 4.);
+                body(10., -6., 4., 16.);
+                body(38., -8., 54., 14.);
+                stroke(56., 4., 53., 18., 9.);
+                body(77., 4., 5., 11.);
+                body(50., -12., 12., 5.);
+                body(87., -11., 4., 5.);
+            }
+            _ => {
+                body(2., -5., 20., 10.);
+                body(1., -6., 5., 15.);
+                body(19., -5., 70., 6.);
+                body(30., 0., 28., 5.);
+                body(83., -3., 35., 3.);
+                body(112., -4., 8., 5.);
+                stroke(36., 3., 31., 14., 6.);
+                if id == 23 {
+                    stroke(51., 3., 55., 12., 9.);
+                    stroke(54., 11., 62., 16., 9.);
+                    stroke(63., -4., 67., -8., 3.);
+                    body(67., -9., 16., 5.);
+                    body(99., -10., 3., 8.);
+                } else {
+                    stroke(51., 3., 53., 16., 9.);
+                    body(34., -10., 17., 3.);
+                    body(35., -9., 3., 5.);
+                    body(48., -9., 3., 5.);
+                    body(86., -11., 3., 7.);
+                }
+            }
         }
     }
     fn drop_picker(&self, l: &Layout, font: &Font) {
-        l.text(font, "索降点", 24., 446., 19., c(SUN));
+        l.text(font, "索降点", 24., 446., 19., c(ICE));
         let hint = if controls::touch_screen() {
             "点选位置"
         } else {
@@ -1352,7 +1463,7 @@ impl Menu {
             let r = drop_rect(i);
             let chosen = self.drop_index == i;
             let ink = if chosen { c(NAVY) } else { c(PALE) };
-            l.rect(r, if chosen { c(0x79f1c6) } else { c(0x1c3c50) });
+            l.rect(r, if chosen { c(ICE) } else { c(0x19384d) });
             let y = r.center().y;
             let x = r.x + (r.w - text_width(font, name, 36) * 0.5 - 24.) * 0.5;
             l.ring(pt(x + 7., y), 7., 1.5, ink);

@@ -4,6 +4,28 @@ use crate::overlay::{CORAL, Hud, MINT, MUTED, Mark, NIGHT, PAPER, SKY, SUN, tint
 mod defense;
 
 const VIOLET: u32 = 0xd5aaff;
+const ICE: u32 = 0x81f2ea;
+const INK: u32 = 0x071c30;
+
+// Shared position, aim, wallet and vitality instruments. The thin lip
+// keeps the same edge visible over both concrete and a dark interior.
+fn panel(ui: &Hud<'_>, x: f32, y: f32, w: f32, h: f32) {
+    ui.tile(x, y + 2., w, h, 7., tint(0x001522, 0.33));
+    ui.tile(x, y, w, h, 7., tint(INK, 0.94));
+    ui.tile(x + 7., y, w - 14., 1., 0., tint(0xc6efff, 0.28));
+}
+
+fn quarters(ui: &Hud<'_>, x: f32, y: f32, width: f32, value: f32, color: u32) {
+    let step = (width + 3.) * 0.25;
+    for i in 0..4 {
+        let x = x + i as f32 * step;
+        ui.tile(x, y, step - 3., 7., 1., c(0x385065));
+        let fill = (4. * value - i as f32).clamp(0., 1.);
+        if fill > 0. {
+            ui.tile(x, y, (step - 3.) * fill, 7., 1., c(color));
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -298,30 +320,46 @@ impl Raid {
         } else {
             "撤离超时"
         };
-        ui.tile(0., 0., l.w, l.h, 0., tint(NIGHT, 0.62));
-        ui.surface(x - 224., y - 148., 448., 296.);
-        if let Some(d) = &run.defense {
-            let score = d.score(self.mini_frogs_defeated);
-            let mode = if d.relaxed {
-                "轻松守馆"
+        ui.tile(0., 0., l.w, l.h, 0., tint(0x051629, 0.65));
+        let guard = run.defense.as_ref();
+        let touch = controls::touch_screen();
+        let left = x - 258.;
+        let top = y - if touch { 142. } else { 159. };
+        panel(ui, left, top, 516., if touch { 259. } else { 318. });
+        ui.tile(left + 8., top, 500., 3., 1., c(accent));
+        let mode = guard.map_or_else(
+            || "单人搜打撤".to_owned(),
+            |d| {
+                let pace = if d.relaxed {
+                    "轻松守馆"
+                } else {
+                    "标准守馆"
+                };
+                format!("{pace}    第 {} 波", d.wave)
+            },
+        );
+        ui.icon(
+            if guard.is_some() {
+                Mark::Book
             } else {
-                "标准守馆"
-            };
-            ui.center(
-                &format!("{mode}   /   第 {} 波   /   {title}", d.wave),
-                x,
-                y - 116.,
-                18.,
-                MUTED,
-                385.,
-            );
+                Mark::Pin
+            },
+            left + 24.,
+            top + 20.,
+            21.,
+            ICE,
+        );
+        ui.line(&mode, pt(left + 54., top + 37.), 16., ICE, 215., false);
+        ui.line(title, pt(left + 24., top + 80.), 30., accent, 310., false);
+        if let Some(d) = guard {
+            let score = d.score(self.mini_frogs_defeated);
             ui.center(
                 &format!("{} 分", score.points()),
-                x,
-                y - 73.,
-                38.,
-                accent,
-                390.,
+                x + 159.,
+                top + 76.,
+                28.,
+                PAPER,
+                139.,
             );
             let detail = if score.cleared == 0 {
                 "完成第一波后才能上榜".to_owned()
@@ -333,76 +371,95 @@ impl Raid {
                     score.bonus()
                 )
             };
-            ui.center(&detail, x, y - 44., 16., PAPER, 402.);
-            ui.center(
-                &format!(
-                    "共击败 {} 只     拾取 {} 个包     完美防守 {} 波",
-                    self.mini_frogs_defeated, run.packs, score.flawless
-                ),
-                x,
-                y - 20.,
-                15.,
-                MUTED,
-                394.,
-            );
+            ui.line(&detail, pt(left + 25., top + 108.), 15., MUTED, 466., false);
         } else {
-            ui.center("奶蛙突围   /   本轮结算", x, y - 112., 15., MUTED, 338.);
-            ui.center(title, x, y - 62., 36., accent, 380.);
-            ui.center(
-                &format!(
-                    "击败 {} 只奶蛙     拾取 {} 个包",
-                    self.mini_frogs_defeated, run.packs
-                ),
-                x,
-                y - 27.,
-                17.,
-                PAPER,
-                380.,
+            ui.line(
+                if win {
+                    "装备已回收，撤离物资已入仓"
+                } else {
+                    "带入物资与背包已损失，刀保留"
+                },
+                pt(left + 25., top + 108.),
+                16.,
+                MUTED,
+                466.,
+                false,
             );
         }
-        ui.tile(x - 192., y - 7., 384., 79., 10., tint(accent, 0.09));
-        let cargo = if let Some(d) = &run.defense {
+        ui.tile(left + 24., top + 126., 468., 1., 0., tint(SKY, 0.28));
+        let stats = [
+            ("击败", self.mini_frogs_defeated.to_string()),
+            ("拾取", format!("{} 包", run.packs)),
+            if let Some(d) = guard {
+                (
+                    "完美防守",
+                    format!("{} 波", d.score(self.mini_frogs_defeated).flawless),
+                )
+            } else {
+                let sec = run.remaining.max(0.).ceil() as u32;
+                ("剩余时间", format!("{:02}:{:02}", sec / 60, sec % 60))
+            },
+        ];
+        for (i, (label, value)) in stats.into_iter().enumerate() {
+            let sx = x + (i as f32 - 1.) * 154.;
+            ui.center(label, sx, top + 150., 15., MUTED, 140.);
+            ui.center(&value, sx, top + 181., 24., PAPER, 140.);
+            if i > 0 {
+                ui.tile(sx - 77., top + 142., 1., 39., 0., tint(SKY, 0.22));
+            }
+        }
+        ui.tile(left + 20., top + 199., 476., 47., 5., tint(SUN, 0.09));
+        let cargo = if let Some(d) = guard {
             format!(
                 "装备已保留    收益 +{}    净额 {:+}",
                 run.value,
                 d.net(run.value)
             )
         } else if win {
-            format!("装备已回收    +{}    物资包 ×{}", run.value, run.packs)
+            format!("撤离收益   +{}", run.value)
         } else {
-            "带入物资与背包已损失".into()
+            "撤离收益   0".into()
         };
-        ui.center(&cargo, x, y + 25., 21., accent, 350.);
+        ui.line(&cargo, pt(left + 34., top + 229.), 17., PAPER, 287., false);
         ui.center(
-            &format!(
-                "余额   {}    {}",
-                run.bank,
-                if controls::touch_screen() {
-                    ""
-                } else {
-                    "B  仓库 / 商店"
-                }
-            ),
-            x,
-            y + 54.,
-            16.,
-            PAPER,
-            350.,
+            &format!("余额  {}", run.bank),
+            x + 160.,
+            top + 229.,
+            17.,
+            SUN,
+            135.,
         );
-        if controls::touch_screen() {
-            return;
+        if !touch {
+            let actions = [
+                (-227., "R", 27., "再出发"),
+                (-99., "B", 27., "仓库 / 商店"),
+                (56., "M / Tab", 68., "选点配装"),
+            ];
+            for (dx, key, width, action) in actions {
+                ui.key(
+                    key,
+                    x + dx,
+                    top + 269.,
+                    width,
+                    key == "R" && self.restart_ready(),
+                );
+                ui.line(
+                    action,
+                    pt(x + dx + width + 9., top + 286.),
+                    16.,
+                    PAPER,
+                    93.,
+                    false,
+                );
+            }
         }
-        ui.key("R", x - 146., y + 98., 28., true);
-        ui.text("再出发", x - 109., y + 115., 16., PAPER);
-        ui.key("M / Tab", x + 2., y + 98., 68., false);
-        ui.text("选点配装", x + 73., y + 115., 16., PAPER);
     }
 
     fn sortie_header(&self, ui: &Hud<'_>, run: &Sortie) {
         let l = ui.layout;
         let sec = run.remaining.max(0.).ceil() as u32;
         let time_color = if sec <= 60 { CORAL } else { SUN };
-        ui.surface(18., 18., 235., 86.);
+        panel(ui, 18., 18., 235., 86.);
         ui.icon(Mark::Clock, 32., 32., 22., time_color);
         ui.center(
             &format!("{:02}:{:02}", sec / 60, sec % 60),
@@ -440,7 +497,7 @@ impl Raid {
             false,
         );
         let right = l.w - 198.;
-        ui.surface(right, 18., 180., 75.);
+        panel(ui, right, 18., 180., 75.);
         ui.icon(Mark::Star, right + 14., 30., 20., SUN);
         ui.line(
             &format!("背包  {}", run.value),
@@ -489,19 +546,23 @@ impl Raid {
         {
             self.sortie_markers(&ui, cam, target);
         }
-        self.reticle(font, first_person);
+        let driving = self.driving_cart();
+        if !driving {
+            self.reticle(font, first_person);
+        }
         if let Some(hit) = &run.impact {
             sniper_feedback(&ui, hit);
         }
+        let cart = self.cart_hint();
         if let Some(d) = &run.defense {
-            defense::hud(self, &ui, run, d);
+            defense::hud(self, &ui, run, d, driving || cart.is_some());
         } else {
             self.sortie_header(&ui, run);
         }
         let right = l.w - 198.;
         let mid = l.w * 0.5;
         if run.hold > 0. {
-            ui.surface(mid - 97., 18., 194., 66.);
+            panel(&ui, mid - 97., 18., 194., 66.);
             ui.center(
                 &format!("撤离中  {:.1} 秒", (HOLD - run.hold).max(0.)),
                 mid,
@@ -519,7 +580,7 @@ impl Raid {
                 .and_then(|v| (v.target - v.position).xz().try_normalize())
                 .unwrap_or_else(|| dir(self.player_yaw));
             let bearing = pt(delta.dot(forward.perp()), -delta.dot(forward)).normalize_or_zero();
-            ui.surface(mid - 97., 18., 194., 51.);
+            panel(&ui, mid - 97., 18., 194., 51.);
             arrow(&ui, pt(mid - 69., 43.), bearing, t.color);
             ui.center(
                 &format!("{}   {:.0}m", t.name, delta.length()),
@@ -533,19 +594,39 @@ impl Raid {
         if run.notice_time > 0. && !run.notice.is_empty() {
             if controls::touch_screen() && run.defense.is_some() {
                 ui.toast(run.notice, l.h - 245., PAPER);
-            } else if run.defense.is_some() && l.w < 900. {
-                let width = (l.w - 316.).min(530.);
+            } else if l.w < 996. {
+                let width = (l.w - 476.).min(530.);
                 ui.surface(mid - width * 0.5, l.h - 152., width, 42.);
                 ui.center(run.notice, mid, l.h - 124., 18., PAPER, width - 24.);
             } else {
                 ui.toast(run.notice, l.h - 152., PAPER);
             }
         }
+        if let Some(hint) = cart {
+            let touch = controls::touch_screen();
+            let width = if touch {
+                (l.w - 310.).min(420.)
+            } else if driving {
+                (l.w - 270.).min(490.)
+            } else {
+                (l.w - 510.).min(240.)
+            };
+            let y = if touch { l.h - 174. } else { l.h - 72. };
+            let center = if driving && !touch {
+                mid.max(247. + width * 0.5)
+            } else {
+                mid
+            };
+            let x = center - width * 0.5;
+            panel(&ui, x, y, width, 45.);
+            ui.icon(Mark::Car, x + 12., y + 11., 23., ICE);
+            ui.center(&hint, center + 14., y + 29., 16., PAPER, width - 52.);
+        }
         // The touch controls own both bottom corners and show the magazine.
         if controls::touch_screen() {
             // Leave room for the score row from the second wave onwards.
             let top = 23. + defense::panel_height(run.defense.as_ref().map_or(1, |d| d.wave));
-            ui.surface(right, top, 180., 38.);
+            panel(&ui, right, top, 180., 38.);
             for (x, icon, value, color) in [
                 (
                     right + 12.,
@@ -565,7 +646,7 @@ impl Raid {
                     46.,
                 );
             }
-            ui.surface(right, top + 42., 180., 32.);
+            panel(&ui, right, top + 42., 180., 32.);
             ui.center(
                 &format!("急救包 ×{}", run.kit.meds),
                 right + 90.,
@@ -577,7 +658,8 @@ impl Raid {
             return;
         }
         let bottom = l.h - 101.;
-        ui.surface(18., bottom, 214., 83.);
+        panel(&ui, 18., bottom - 35., 214., 118.);
+        ui.tile(32., bottom + 1., 184., 1., 0., tint(SKY, 0.26));
         for (i, (icon, value, max, col)) in [
             (
                 Mark::Plus,
@@ -592,29 +674,32 @@ impl Raid {
         {
             let y = bottom + 25. + i as f32 * 32.;
             ui.icon(icon, 31., y - 11., 22., col);
-            ui.meter(61., y - 4., 107., 8., value / max, col);
+            quarters(&ui, 61., y - 4., 105., value / max, col);
             ui.center(
                 &format!("{:.0}", value.max(0.).ceil()),
-                198.,
-                y + 6.,
-                17.,
+                194.,
+                y + 7.,
+                20.,
                 col,
                 43.,
             );
         }
-        ui.surface(18., bottom - 44., 128., 37.);
+        ui.key("H", 31., bottom - 28., 22., false);
         ui.center(
-            &format!("H 急救 ×{}", run.kit.meds),
-            82.,
-            bottom - 20.,
+            &format!("急救包  ×{}", run.kit.meds),
+            111.,
+            bottom - 11.,
             16.,
             if run.kit.meds > 0 { MINT } else { MUTED },
             106.,
         );
+        if driving {
+            return;
+        }
         if let Some(kind) = self.equipped_firearm {
             let (loaded, reserve) = self.round_counts(kind);
             let x = l.w - 250.;
-            ui.surface(x, bottom, 232., 83.);
+            panel(&ui, x, bottom, 232., 83.);
             ui.line(
                 self.gun_id(kind)
                     .map_or(kind.label(), |id| crate::armory::GUNS[id].name),
@@ -624,7 +709,12 @@ impl Raid {
                 131.,
                 false,
             );
-            let action = if let Some(m) = self.reload_motion() {
+            let capacity = self
+                .gun_id(kind)
+                .map_or(loaded.max(1), |id| crate::armory::GUNS[id].mag);
+            let low = loaded <= capacity / 5;
+            let motion = self.reload_motion();
+            let action = if let Some(m) = motion {
                 ui.meter(x + 15., bottom + 74., 202., 3., m.progress(), MINT);
                 "换弹中"
             } else if loaded == 0 && reserve == 0 {
@@ -632,6 +722,16 @@ impl Raid {
             } else {
                 "R 换弹"
             };
+            if motion.is_none() {
+                ui.meter(
+                    x + 15.,
+                    bottom + 74.,
+                    202.,
+                    3.,
+                    loaded as f32 / capacity as f32,
+                    if low { CORAL } else { ICE },
+                );
+            }
             ui.center(
                 action,
                 x + 186.,
@@ -643,8 +743,8 @@ impl Raid {
             ui.line(
                 &format!("{loaded:02}"),
                 pt(x + 14., bottom + 67.),
-                30.,
-                if loaded == 0 { CORAL } else { SUN },
+                34.,
+                if low { CORAL } else { PAPER },
                 53.,
                 false,
             );
@@ -659,7 +759,7 @@ impl Raid {
             ui.center("F 检视  3 刀", x + 182., bottom + 64., 14., MUTED, 92.);
         } else {
             let x = l.w - 250.;
-            ui.surface(x, bottom, 232., 83.);
+            panel(&ui, x, bottom, 232., 83.);
             let title = crate::armory::KNIVES[run.kit.blade as usize];
             let col = match run.kit.blade {
                 1 => MINT,

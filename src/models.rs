@@ -110,7 +110,15 @@ pub(crate) fn counselor_head(s: &mut Scene, skin: u32, near: bool, blink: f32) {
 }
 mod student;
 pub use portrait::Walker;
+#[derive(Clone, Copy)]
+pub(crate) struct DepotArm {
+    pub elbow: Vec3,
+    pub wrist: Vec3,
+    pub palm: Vec3,
+}
+
 enum View {
+    Depot(Look, [DepotArm; 2]),
     Walker(Walker, bool, Option<gait::Gait>),
     External(u32),
     Rappel(f32, Look),
@@ -158,6 +166,20 @@ pub(crate) fn fitting(s: &mut Scene, look: Look, yaw: f32, walking: bool) {
         View::Player(Some(gait), false, look),
     );
 }
+// Match the mission outfit and the saved campus appearance. The gloves are
+// drawn with the weapon in its own pass, so the bare hands must stay hidden.
+pub(crate) fn depot_student(s: &mut Scene, look: Look, arms: [DepotArm; 2]) {
+    body(
+        s,
+        Vec2::ZERO,
+        -0.048,
+        0.,
+        (0., 0.),
+        Ride::Walk,
+        View::Depot(look, arms),
+    );
+}
+
 pub(crate) fn rappeller(s: &mut Scene, feet: Vec3, yaw: f32, bend: f32, look: Look) {
     body(
         s,
@@ -209,7 +231,8 @@ fn body(s: &mut Scene, p: Vec2, y: f32, yaw: f32, walk: (f32, f32), ride: Ride, 
         View::FirstPerson(_) | View::Player(_, true, _) | View::Sortie(_, true, _)
     );
     let look = match view {
-        View::Player(_, _, l)
+        View::Depot(l, _)
+        | View::Player(_, _, l)
         | View::Sortie(_, _, l)
         | View::Rappel(_, l)
         | View::FirstPerson(l) => Some(l),
@@ -217,7 +240,7 @@ fn body(s: &mut Scene, p: Vec2, y: f32, yaw: f32, walk: (f32, f32), ride: Ride, 
     };
     let outfit = look.unwrap_or_default();
     // Preserve the mission uniform until the player chooses their own outfit.
-    let student = matches!(view, View::Sortie(..) | View::Rappel(..))
+    let student = matches!(view, View::Depot(..) | View::Sortie(..) | View::Rappel(..))
         && [Top, Fabric, Trousers, Bag, Shoes]
             .iter()
             .all(|&p| outfit.get(p) == 0);
@@ -234,7 +257,11 @@ fn body(s: &mut Scene, p: Vec2, y: f32, yaw: f32, walk: (f32, f32), ride: Ride, 
     let shirt = match view {
         View::External(color) => color,
         View::Walker(w, ..) => w.shirt(),
-        View::Rappel(..) | View::FirstPerson(_) | View::Player(..) | View::Sortie(..) => 0xff673a,
+        View::Depot(..)
+        | View::Rappel(..)
+        | View::FirstPerson(_)
+        | View::Player(..)
+        | View::Sortie(..) => 0xff673a,
     };
     let bike = matches!(
         ride,
@@ -617,7 +644,12 @@ fn body(s: &mut Scene, p: Vec2, y: f32, yaw: f32, walk: (f32, f32), ride: Ride, 
         } else {
             (elbow, hand)
         };
-        let wrist = hand.lerp(elbow, 0.20);
+        let (elbow, wrist, hand) = if let View::Depot(_, arms) = view {
+            let arm = arms[usize::from(side > 0.)];
+            (arm.elbow, arm.wrist, arm.palm)
+        } else {
+            (elbow, hand.lerp(elbow, 0.20), hand)
+        };
         if student {
             student::arm(s, side, shoulder, elbow, wrist, hand);
         } else if look.is_some() {
@@ -707,6 +739,9 @@ fn body(s: &mut Scene, p: Vec2, y: f32, yaw: f32, walk: (f32, f32), ride: Ride, 
             if near && (varsity || track) {
                 apparel::cuff(s, wrist, hand, shirt);
             }
+        }
+        if matches!(view, View::Depot(..)) {
+            continue;
         }
         if holding {
             portrait::books(s, bob, near, scarf);

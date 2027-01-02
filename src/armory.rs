@@ -109,8 +109,8 @@ pub(crate) const KNIVES: [&str; 23] = [
     "直刀",
 ];
 pub(crate) const DEFAULT_GUNS: [usize; 2] = [12, 31];
-/// Exhibition order only. The full catalogue above also defines the persistent
-/// inventory layout and the IDs used by saved defense rounds.
+/// New library deployments and the shop use these four persistent IDs.
+/// Keep the full catalogue above for old checkpoints and the invasion mode.
 pub(crate) const FIELD_GUNS: [usize; 4] = [23, 24, 12, 31];
 pub(crate) const ITEMS: [&str; 3] = ["通用弹", "狙击弹", "急救包"];
 pub(crate) const STEP: [u32; 3] = [30, 5, 1];
@@ -175,6 +175,24 @@ fn pay(wallet: &mut u32, price: u32) -> bool {
     true
 }
 impl Armory {
+    /// Project the shared warehouse into a library loadout. Do not migrate
+    /// the actual selection: older saves and the invasion use the same IDs.
+    pub fn library(&self) -> Self {
+        let mut view = *self;
+        for (gun, fallback) in view.selected.iter_mut().zip(DEFAULT_GUNS) {
+            if !FIELD_GUNS.contains(gun) {
+                *gun = fallback;
+            }
+        }
+        view
+    }
+    pub fn issue_library(&mut self) -> Bag {
+        let mut view = self.library();
+        let bag = view.issue();
+        self.guns = view.guns;
+        self.stock = view.stock;
+        bag
+    }
     pub fn bag(&self) -> Bag {
         let mut bag = Bag {
             blade: self.blade,

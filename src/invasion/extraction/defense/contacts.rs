@@ -35,6 +35,7 @@ const SHELLS: [&[[f32; 6]]; works::NAMES.len()] = [
         [0., 0., 3.2, 1.28, 0.415, 0.565],
     ],
     &[
+        [0., 0., 2. * row::HALF, 0.18, 0.42, 0.58],
         [0., -0.85, 3.52, 0.15, -0.04, 0.16],
         [0., 0.85, 3.52, 0.15, -0.04, 0.16],
         [-0.46, -0.48, 1.93, 0.13, -0.036, 0.676],
@@ -74,14 +75,7 @@ const SHELLS: [&[[f32; 6]]; works::NAMES.len()] = [
         [0., 0., 1.5, 1.53, 2.86, 3.96],
     ],
     &[
-        [-0.97, -0.93, 0.23, 0.59, -0.02, 0.60],
-        [-0.97, 0.93, 0.23, 0.59, -0.02, 0.60],
-        [0.57, -0.93, 0.23, 0.59, -0.02, 0.60],
-        [0.57, 0.93, 0.23, 0.59, -0.02, 0.60],
-        [-0.2, 0., 1.59, 2.8, 0.455, 1.025],
-        [-0.2, 0., 1.38, 2.36, 1.01, 1.99],
-        [-0.2, 0., 1.73, 2.82, 1.947, 2.093],
-        [-0.2, 0., 1.4, 2.45, 2.07, 2.17],
+        // The cart leaves this bay. Only the fixed sign contacts the world.
         [1.17, 0., 0.11, 0.11, -0.075, 2.415],
         [1.17, 0., 0.97, 0.17, 1.675, 2.585],
     ],
@@ -102,6 +96,52 @@ fn bounds(p: Vec2, size: Vec2, bottom: f32, top: f32) -> (Vec3, Vec3) {
 }
 
 impl Tower {
+    // In plan view a machine may cross another machine, but each of its
+    // feet must be on a single level. The arch span is allowed to overhang.
+    pub(super) fn supported(&self, field: &field::Field) -> bool {
+        let top = floor(self.p) + self.lift;
+        if !field
+            .support(self.p)
+            .is_some_and(|h| (h - top).abs() < 0.005)
+        {
+            return false;
+        }
+        // A second panel may sit at the same height. All feet must belong
+        // to the same slab so withdrawing its neighbour cannot strand them.
+        let Some(slab) = field
+            .footprints()
+            .find(|s| s.gap(self.p) <= 0. && (s.top - top).abs() < 0.005)
+        else {
+            return false;
+        };
+        self.solids().filter(|s| s.base < top + 0.25).all(|s| {
+            let x = s.axis * s.radius.x;
+            let z = s.axis.perp() * s.radius.y;
+            [x + z, x - z, -x + z, -x - z]
+                .into_iter()
+                .all(|offset| slab.gap(s.p + offset) <= 0.005)
+        })
+    }
+
+    pub(super) fn hits_fixture(&self, wall: Solid) -> bool {
+        if wall.top <= floor(self.p) + self.lift + 0.005 || wall.gap(self.p) > self.contact_radius()
+        {
+            return false;
+        }
+        self.solids().any(|s| {
+            if s.base >= wall.top || wall.base >= s.top {
+                return false;
+            }
+            // Project both oriented rectangles onto both pairs of axes.
+            let extent = |t: Solid, axis: Vec2| {
+                t.radius.x * t.axis.dot(axis).abs() + t.radius.y * t.axis.perp_dot(axis).abs()
+            };
+            [s.axis, s.axis.perp(), wall.axis, wall.axis.perp()]
+                .into_iter()
+                .all(|axis| (s.p - wall.p).dot(axis).abs() < extent(s, axis) + extent(wall, axis))
+        })
+    }
+
     pub(in crate::invasion::extraction) fn contact_radius(&self) -> f32 {
         match self.kind {
             0 => 5.1,
@@ -113,15 +153,17 @@ impl Tower {
     // Keep XZ local and Y in world coordinates. Rays only need one rotation,
     // regardless of how many solid parts make up this tower.
     fn boxes(&self, axis: Vec2) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-        let h = floor(self.p);
-        let base = art::footing(self.kind, self.p, self.yaw, h);
+        let h = floor(self.p) + self.lift;
+        let base = (self.lift == 0.)
+            .then(|| art::footing(self.kind, self.p, self.yaw, h))
+            .flatten();
         let y = base.map_or(h, |(_, top)| top) + 0.053;
         let slab =
             base.map(|(size, top)| bounds(Vec2::ZERO, size.xz(), top + 0.04 - size.y, top + 0.04));
         let parts = SHELLS[self.kind];
         let count = if self.kind == 0 {
             // One continuous strip on the plaza; follow individual treads on steps.
-            if (0.01..library::DECK).contains(&h) {
+            if self.lift == 0. && (0.01..library::DECK).contains(&h) {
                 16
             } else {
                 1
@@ -272,6 +314,8 @@ mod tests {
             (0, 0., true),
             (8, 0., true),
             (8, 2.42, false),
+            (9, 0., true),
+            (9, 1.17, false),
             (10, 0., true),
             (10, -0.48, false),
             (2, 0., false),

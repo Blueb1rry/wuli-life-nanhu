@@ -96,6 +96,7 @@ impl Blade {
             self.inspect = 0.;
             self.flip = 0.;
             self.heavy = false;
+            self.fence_contact = false;
             combo.queued = false;
             combo.victims = [None; 2];
         } else if self.duration <= 0. {

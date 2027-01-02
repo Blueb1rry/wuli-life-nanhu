@@ -313,7 +313,7 @@ impl Cabin<'_> {
 
     fn wheel(&mut self, g: &Game) {
         let rotation = Vec2::from_angle(
-            wheel_angle(if g.race.active {
+            wheel_angle(if g.race.active || g.raid.driving_cart() {
                 g.race.steer
             } else {
                 g.suspension.cabin_steer
@@ -604,7 +604,18 @@ pub(crate) fn draw(u: &overlay::Hud, g: &Game, speed: f32) {
     if !controls::touch_screen() {
         if !g.race.active {
             label("空格  刹车", 428., -69., 16., WHITE_INK, 117.);
-            label("C  下车", 428., -36., 16., MINT, 117.);
+            label(
+                if g.raid.driving_cart() {
+                    "E  下车"
+                } else {
+                    "C  下车"
+                },
+                428.,
+                -36.,
+                16.,
+                MINT,
+                117.,
+            );
             return;
         }
         label("油门", -435., -77., 14., 0xc0d4df, 65.);

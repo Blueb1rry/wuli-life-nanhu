@@ -32,7 +32,7 @@ impl Raid {
             } else {
                 self.lookout().map(|rig| naiwa::Targets::posed(&rig, None))
             },
-            ball: r.ball.map(|(p, t)| Roof::ball_pos(p, t).extend(1.65)),
+            ball: r.ball.map(|(p, t)| r.ball_pos(p, t).extend(1.65)),
         }
     }
     pub(in crate::invasion) fn shoot_roof(&mut self, at: Vec3, kind: FirearmKind, ball: bool) {
@@ -83,10 +83,12 @@ impl Raid {
     // library interior. Deployed works take damage along the clipped ray.
     fn trace_gaze(&self, target: Vec3) -> Vec3 {
         let far = target + (target - EYES).normalize_or_zero() * 15.;
-        let walls = barricades()
-            .into_iter()
-            .map(|w| (xyz(w.p - w.radius, w.base), xyz(w.p + w.radius, w.top)));
-        let end = hall::first_box_hit(EYES, far, walls).unwrap_or(far);
+        let end = self
+            .sortie
+            .as_ref()
+            .and_then(|s| s.defense.as_ref())
+            .and_then(|d| d.field.ray_hit(EYES, far))
+            .unwrap_or(far);
         let end = self
             .sortie
             .as_ref()

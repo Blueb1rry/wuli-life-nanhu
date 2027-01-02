@@ -12,10 +12,16 @@ pub(super) struct Guard {
     // Fraction of maximum health recently removed by automatic fire.
     // Shared by every tower, including pollen and book ricochets.
     spent: f32,
+    // Independent expiry avoids refreshing a strong debuff from a weaker field.
+    pollen: [f32; 5],
+    pollen_cd: f32,
 }
 
 impl Guard {
     pub(super) fn tick(&mut self, dt: f32, relaxed: bool) {
+        for left in &mut self.pollen {
+            *left = (*left - dt).max(0.);
+        }
         self.open = (self.open - dt).max(0.);
         let recovery = if relaxed { 0.045 } else { 0.022 };
         self.spent = (self.spent - dt * recovery).max(0.);
@@ -29,9 +35,43 @@ impl Guard {
 }
 
 impl Runner {
-    // Ratios relative to a regular runner. Neither a lift nor the gate
-    // can move a unit in the heavy class, even during a guard break.
-    fn mass(&self) -> f32 {
+    // Several overlapping beds have only one pulse clock per target.
+    pub(super) fn pollinate(&mut self, level: u8, dt: f32) -> Option<f32> {
+        if self.guard.pollen_cd > 0. {
+            self.guard.pollen_cd -= dt;
+        }
+        if level == 0 {
+            self.guard.pollen_cd = self.guard.pollen_cd.max(0.);
+            return None;
+        }
+        let i = usize::from(level.min(5) - 1);
+        self.guard.pollen[i] = (2. + i as f32).min(4.);
+        if self.guard.pollen_cd > 0.00001 {
+            return None;
+        }
+        self.guard.pollen_cd = (self.guard.pollen_cd + 1.).max(0.);
+        Some([6., 10., 15., 20., 25.][i])
+    }
+
+    fn pollen_factor(&self) -> f32 {
+        self.guard
+            .pollen
+            .iter()
+            .rposition(|&left| left > 0.)
+            .map_or(0., |i| [0.15, 0.25, 0.35, 0.4, 0.45][i])
+            * if self.troop == Troop::Boss { 0.5 } else { 1. }
+    }
+
+    pub(super) fn outgoing(&self) -> f32 {
+        1. - self.pollen_factor()
+    }
+
+    pub(super) fn incoming(&self) -> f32 {
+        1. + self.pollen_factor()
+    }
+
+    // Ratios relative to a regular runner.
+    pub(super) fn mass(&self) -> f32 {
         match self.troop {
             Troop::Scout => 0.7,
             Troop::Regular => 1.,
@@ -186,6 +226,10 @@ impl Raid {
         let Some(r) = d.runners.iter_mut().find(|r| r.id == f.id) else {
             return power;
         };
+        let power = power * r.incoming();
+        if power > 0. && d.wave > 1 {
+            r.detour.alert();
+        }
         if d.counter && r.troop == Troop::Boss {
             if self.player.distance_squared(f.pos) > command::SHIELD_RADIUS.powi(2) {
                 return 0.;
@@ -216,6 +260,53 @@ mod tests {
         f.hp = 1000.;
         f.max_hp = f.hp;
         (d, actors)
+    }
+
+    #[test]
+    fn strongest_bed_wins_one_pulse_and_weaker_pollen_cannot_refresh_it() {
+        for levels in [[1, 3, 2], [3, 2, 1]] {
+            let (mut d, mut actors) = lane(Troop::Regular);
+            for lv in levels {
+                let mut bed = Tower::new(4, actors[0].pos, 0.);
+                bed.level = lv;
+                d.towers.push(bed);
+            }
+            let hits = d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.);
+            assert_eq!(hits, vec![(actors[0].id, 15.)]);
+            assert_eq!(d.runners[0].slow, 0.);
+            assert_eq!(d.runners[0].outgoing(), 0.65);
+            assert_eq!(d.runners[0].incoming(), 1.35);
+            d.towers.retain(|b| b.level == 1);
+            assert!(
+                d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.)
+                    .is_empty()
+            );
+            assert_eq!(d.runners[0].outgoing(), 0.65);
+            for _ in 0..40 {
+                d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.);
+            }
+            assert_eq!(d.runners[0].outgoing(), 0.85);
+            d.towers.clear();
+            for _ in 0..21 {
+                d.operate(0.1, &mut actors, Vec2::ZERO, &mut 100.);
+            }
+            assert_eq!(d.runners[0].outgoing(), 1.);
+        }
+    }
+
+    #[test]
+    fn pollen_multiplies_personal_damage_and_halves_the_modifier_for_captains() {
+        let mut game = Game::default();
+        game.start_extraction();
+        let raid = &mut game.raid;
+        for (troop, bonus) in [(Troop::Regular, 0.25), (Troop::Boss, 0.125)] {
+            let (mut d, actors) = lane(troop);
+            d.runners[0].pollinate(2, 0.);
+            assert_eq!(d.runners[0].outgoing(), 1. - bonus);
+            raid.sortie.as_mut().unwrap().defense = Some(d);
+            raid.mini_frogs = actors;
+            assert_eq!(raid.guard_player_damage(0, 100.), 100. * (1. + bonus));
+        }
     }
 
     #[test]

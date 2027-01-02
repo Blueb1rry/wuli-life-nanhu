@@ -14,6 +14,9 @@ path = "src/main.rs"
 [profile.release]
 # Do not ship internal symbol names in the offline or streamed WebAssembly.
 strip = "symbols"
+# Optimize across module boundaries without lowering runtime optimization.
+# One release unit reduces duplicate code in the offline WebAssembly build.
+codegen-units = 1
 
 [features]
 frame-benchmark = []

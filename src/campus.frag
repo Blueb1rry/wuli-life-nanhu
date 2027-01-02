@@ -31,6 +31,7 @@ uniform float Mood;
 uniform float Weather; // 0 clear, 1 overcast, 2 rain
 uniform vec4 Sun; // xyz points to the sun, y=1. w enables close surface detail.
 uniform float Thermal;
+uniform float ShuttleEye;
 vec3 thermal_ramp(float h){
  h=clamp(h,0.,1.);
  vec3 c0=vec3(.028,.044,.135);
@@ -400,6 +401,28 @@ vec3 belowLake(float kind){
 void main(){
  float t=ST.z;
  if(Flow.w<0.){ gl_FragColor=vec4(belowLake(t),1.); return; }
+ // Dither rather than alpha-blend an unsorted mesh. Only shuttle faces
+ // near an intersection carry signed distance in their alpha channel.
+ if(t>99.5 || ShuttleEye>.5){
+    bool hull=t>99.5;
+    if(hull)t-=100.;
+    float d=hull?C.a-.5:distance(P,View.xyz)-1.85;
+    if(!hull && P.y<View.y-1.22)d=1.;
+    if(d<.26){
+       float seed=fract(52.982*fract(dot(floor(gl_FragCoord.xy),vec2(.06711,.005837))));
+       float wave=.015*sin(P.y*34.-View.w*5.+P.z*3.1)+.009*sin(P.x*38.+View.w*4.);
+       d+=wave;
+       float edge=1.-smoothstep(.014,.067,abs(d-.055));
+       float halo=1.-smoothstep(.05,.24,abs(d-.055));
+       float sweep=pow(max(0.,cos(26.*P.y-View.w*7.)),6.);
+       if(d<-.25 || seed>smoothstep(hull?-.24:-.22,.15,d)+edge*.46)discard;
+       if(edge>.02 || seed<halo*(.33+.46*sweep)){
+          vec3 glow=mix(vec3(.03,.61,.76),vec3(.68,1.,.97),edge*.94+.06*sweep);
+          gl_FragColor=vec4(glow,1.);
+          return;
+       }
+    }
+ }
  vec3 base=C.rgb;
  if(t>5.5 && t<6.5){
   vec4 leaf=texture2D(Leaves,ST.xy,-.7);

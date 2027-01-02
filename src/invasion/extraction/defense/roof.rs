@@ -62,6 +62,8 @@ pub(super) struct Roof {
     pub(super) out: f32,
     pub(super) leap: f32,
     rage: f32,
+    target_lift: f32,
+    puddle_lift: f32,
     ball: Option<(Vec2, f32)>,
     puddle: Option<(Vec2, f32)>,
     beam: Option<Beam>,
@@ -128,9 +130,10 @@ impl Roof {
             Skill::Crew => RoofPose::Crew(u),
         }
     }
-    fn ball_pos(target: Vec2, age: f32) -> Vec3 {
+    fn ball_pos(&self, target: Vec2, age: f32) -> Vec3 {
         let u = (age / FLIGHT).min(1.);
-        PALMS.lerp(xyz(target, floor(target) + 0.25), u) + Vec3::Y * (60. * u * (1. - u))
+        PALMS.lerp(xyz(target, floor(target) + self.target_lift + 0.25), u)
+            + Vec3::Y * (60. * u * (1. - u))
     }
     fn advance(&mut self, dt: f32) {
         self.quake = (self.quake - dt).max(0.);
@@ -207,6 +210,7 @@ impl Defense {
             && (n.wrapping_mul(2654435761) ^ self.wave.rotate_left(16) ^ self.cash.rotate_left(7))
                 .count_ones()
                 >= 16;
+        self.roof.target_lift = self.field.support(target).map_or(0., |h| h - floor(target));
         self.roof.boost = boost;
         self.roof.turn = n.wrapping_add(1);
         self.roof.cast = Some(Cast {
@@ -284,7 +288,7 @@ impl Defense {
             Skill::Laser => {
                 self.reset_beam();
                 self.roof.beam = Some(Beam {
-                    target: xyz(c.target, floor(c.target) + 1.1),
+                    target: xyz(c.target, floor(c.target) + self.roof.target_lift + 1.1),
                     end: EYES,
                     ..Default::default()
                 });
@@ -365,10 +369,10 @@ impl Raid {
     }
     pub(in crate::invasion) fn in_syrup(&self) -> bool {
         self.roof_state()
-            .and_then(|r| r.puddle)
-            .is_some_and(|(p, _)| {
+            .and_then(|r| r.puddle.map(|(p, _)| (p, r.puddle_lift)))
+            .is_some_and(|(p, lift)| {
                 self.player.distance_squared(p) < BLAST * BLAST
-                    && (self.player_h - floor(self.player)).abs() < 0.45
+                    && (self.player_h - floor(self.player) - lift).abs() < 0.45
             })
     }
     pub(crate) fn finale_music(&self) -> bool {
@@ -429,21 +433,17 @@ impl Raid {
                 let p = *p;
                 d.roof.ball = None;
                 d.roof.puddle = Some((p, 5.));
+                d.roof.puddle_lift = d.roof.target_lift;
+                let h = floor(p) + d.roof.puddle_lift;
                 d.roof.cue = 7;
                 d.damage_works(p, BLAST, if d.roof.boost { 74. } else { 55. });
-                if self.player.distance_squared(p) < BLAST * BLAST
-                    && (self.player_h - floor(p)).abs() < 4.
+                if xyz(self.player, self.player_h).distance_squared(xyz(p, h)) < BLAST * BLAST
+                    && (self.player_h - h).abs() < 4.
                 {
                     damage = if d.relaxed { 12. } else { 24. };
                     d.roof.quake = 0.48;
                 }
-                self.push_burst(
-                    xyz(p, floor(p) + 0.6),
-                    0.54,
-                    BLAST,
-                    0xffcd49,
-                    BurstKind::Starburst,
-                );
+                self.push_burst(xyz(p, h + 0.6), 0.54, BLAST, 0xffcd49, BurstKind::Starburst);
             }
         }
         damage += self.advance_beam(dt);

@@ -10,12 +10,16 @@ mod board;
 mod checkpoint;
 mod command;
 mod crew;
+mod field;
+mod flow;
 mod integrity;
 mod roof;
 use roof::{Roof, RoofPose};
 mod contacts;
 mod plan;
 mod routing;
+mod row;
+mod shuttle;
 mod stagger;
 mod weight;
 mod works;
@@ -40,6 +44,13 @@ pub(crate) enum Troop {
 
 #[derive(Default)]
 struct Runner {
+    detour: assault::Detour,
+    impulse: shuttle::Motion,
+    trail: flow::Trail,
+    perch: f32,
+    ambush: bool,
+    aim_y: f32,
+    aim_floor: f32,
     crew: crew::Crew,
     lane: usize,
     slot: usize,
@@ -62,6 +73,9 @@ struct Runner {
 }
 
 pub(super) struct Defense {
+    pub(super) field: field::Field,
+    flow: flow::Flow,
+    fleet: shuttle::Fleet,
     pub(super) wave: u32,
     pub(super) counter: bool,
     cleared: u32,
@@ -134,6 +148,9 @@ impl Defense {
     }
     fn new() -> Self {
         Self {
+            field: Default::default(),
+            flow: Default::default(),
+            fleet: Default::default(),
             wave: 1,
             counter: false,
             cleared: 0,
@@ -165,9 +182,7 @@ impl Defense {
         }
     }
     pub(super) fn draw(&self, s: &mut Scene, t: f32, actors: &[MiniFrog], player: Vec2) {
-        for b in barricades() {
-            barricade_art::draw(s, b.p, b.radius, b.top);
-        }
+        self.field.draw_for(s, self.cleared == 0);
         fixtures::objective(s, approach::GOAL, self.hp / 100., t);
         for (i, b) in self.towers.iter().enumerate() {
             // Only the preview follows the pointer. Invalid drops leave both
@@ -179,7 +194,13 @@ impl Defense {
             art::draw(
                 s,
                 b.kind,
-                pos,
+                art::Anchor(
+                    pos,
+                    self.preview_lift(i, pos),
+                    b.shot
+                        .and_then(|(id, _)| actors.iter().find(|f| f.id == id))
+                        .map_or(0., |f| f.y),
+                ),
                 b.level,
                 b.yaw,
                 b.flash / TRAVEL,
@@ -262,15 +283,23 @@ impl Defense {
             self.towers[i].reset();
         }
         self.begin();
+        self.fleet.deploy(&self.field, &self.towers);
         self.roof.start(self.wave, self.counter, self.relaxed);
     }
 }
 
 impl Sortie {
+    pub(in crate::invasion) fn on_watchtower(&self, id: u32) -> bool {
+        self.defense
+            .as_ref()
+            .is_some_and(|d| d.wave == 1 && d.runners.iter().any(|r| r.id == id && r.perch > 0.))
+    }
+
     pub(in crate::invasion) fn holding_attack(&self, id: u32) -> bool {
         if let Some(d) = &self.defense {
             d.runners.iter().any(|r| {
-                r.id == id && (r.ranged || r.windup > 0. || r.recover > 0. || r.delay > 0.)
+                r.id == id
+                    && (r.ambush || r.ranged || r.windup > 0. || r.recover > 0. || r.delay > 0.)
             })
         } else {
             self.blade_staggers
@@ -283,10 +312,12 @@ impl Game {
     pub(crate) fn deploy_defense(&mut self, index: usize) {
         self.start_extraction_at(index);
         let r = &mut self.raid;
-        r.apply_kit(self.store.defense_bag());
+        r.apply_kit(self.store.library().defense_bag());
         let s = r.sortie.as_mut().unwrap();
         s.loot.clear();
         let mut d = Defense::new();
+        let roll = macroquad::rand::gen_range(0_u32, 3);
+        d.field = field::Field::layout(((self.time.to_bits() % 3 + roll) % 3) as u8);
         d.cash = s.bank;
         d.relaxed = self.guard.relaxed;
         s.defense = Some(d);
@@ -311,7 +342,7 @@ impl Raid {
         let id = d
             .runners
             .iter()
-            .find(|r| r.troop == Troop::Boss || (d.wave == 1 && r.ranged))?
+            .find(|r| r.troop == Troop::Boss || (d.wave == 1 && r.ranged && r.perch == 0.))?
             .id;
         self.mini_frogs.iter().any(|f| f.id == id).then_some(id)
     }
@@ -439,6 +470,12 @@ impl Raid {
     pub(crate) fn cleared_waves(&self) -> u32 {
         self.defense_score().cleared
     }
+    pub(in crate::invasion) fn strike_fence(&mut self, at: Vec3, damage: f32) -> bool {
+        self.sortie
+            .as_mut()
+            .and_then(|s| s.defense.as_mut())
+            .is_some_and(|d| d.field.strike(at, damage))
+    }
     pub(super) fn occupy_library(&mut self) {
         for (x, z) in [
             (0., -14.),
@@ -456,11 +493,52 @@ impl Raid {
         for (x, z) in [(0., -136.), (-8., -118.), (9., -112.)] {
             self.try_sortie_spawn(pt(x, z), false, false);
         }
+        // Guard the library-facing side of the two front emplacements.
+        // Their exposed sides face the three rope drops to the north.
+        let front: Vec<_> = self
+            .sortie
+            .as_ref()
+            .unwrap()
+            .defense
+            .as_ref()
+            .unwrap()
+            .field
+            .panels()
+            .take(2)
+            .filter_map(|(_, p)| p.map(|p| p + Vec2::Y * 2.55))
+            .collect();
+        for &p in &front {
+            self.try_sortie_spawn(p, false, false);
+        }
         let d = self.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+        // Keep the patrol at ground level. Sentries stand on the actual
+        // platforms and do not claim the hall commander's rig.
+        for feet in d.field.snipers() {
+            let id = self.next_entity_id;
+            self.next_entity_id += 1;
+            let pos = feet.xz();
+            let dir = self.player - pos;
+            self.mini_frogs.push(MiniFrog {
+                student: usize::MAX,
+                id,
+                pos,
+                y: feet.y - floor(pos),
+                yaw: (-dir.x).atan2(dir.y),
+                hp: 60.,
+                max_hp: 60.,
+                hop_phase: 0.,
+                attack_cd: 1.6,
+                elite: false,
+                hit_flash: 0.,
+            });
+        }
         for f in &self.mini_frogs {
-            let ranged = hall::inside(f.pos) && (f.pos.y - library::CENTER.y).abs() < 0.1;
+            let ranged =
+                f.y > 0. || hall::inside(f.pos) && (f.pos.y - library::CENTER.y).abs() < 0.1;
             d.runners.push(Runner {
                 id: f.id,
+                perch: f.y,
+                ambush: front.contains(&f.pos),
                 ranged,
                 troop: if ranged {
                     Troop::Sniper
@@ -479,7 +557,22 @@ impl Raid {
         }
         let first = self.sortie.as_ref().unwrap().defense.as_ref().unwrap().wave == 1;
         if first {
-            self.step_minions(dt, 1., cap);
+            let d = self.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+            for guard in d.runners.iter_mut().filter(|r| r.ambush) {
+                // Don't abandon cover just because the player entered the
+                // normal aggro radius. Break concealment for a flank, a
+                // close approach, or incoming fire.
+                let Some(f) = self.mini_frogs.iter().find(|f| f.id == guard.id) else {
+                    continue;
+                };
+                let towards = self.player - f.pos;
+                guard.ambush = f.hp == f.max_hp
+                    && towards.length_squared() > 8. * 8.
+                    && d.field
+                        .ray_hit(f.center(), xyz(self.player, self.player_eye_h))
+                        .is_some();
+            }
+            self.guard_minions(dt, cap);
         } else {
             self.step_roof(dt);
         }
@@ -525,7 +618,13 @@ impl Raid {
             inside,
         );
         let msg = (cast == Some(5)).then(|| d.broadcast(&self.mini_frogs));
-        let hits = d.operate(dt, &mut self.mini_frogs, self.player, &mut self.life);
+        let mut hits = d.operate_at(
+            dt,
+            &mut self.mini_frogs,
+            xyz(self.player, self.player_h),
+            &mut self.life,
+        );
+        d.cart_impacts(dt, &mut self.mini_frogs, &mut hits);
         let damage = d.march(
             dt,
             &mut self.mini_frogs,
@@ -606,6 +705,7 @@ impl Raid {
         let reward = d.wave_reward();
         s.value = s.value.saturating_add(reward);
         d.cash = d.cash.saturating_add(reward);
+        d.fleet.park();
         d.reward(self.mini_frogs_defeated as u32);
         self.ads = 0.;
         self.ads_toggled = false;
@@ -622,5 +722,7 @@ impl Raid {
     }
 }
 
+#[cfg(test)]
+mod elevation;
 #[cfg(test)]
 mod tests;

@@ -798,6 +798,18 @@ impl Game {
         let start = life::traffic::Frame::capture(self);
         let prev_h = self.h;
         let grounded = self.motion.grounded;
+        if self.raid.defending() && self.shuttle_input(dt, input) {
+            let boarding = self.raid.shuttle_boarding();
+            self.step_mode(dt, scene, input);
+            // A stop may be destroyed, or planning may begin while still seated.
+            if !self.raid.driving_cart() {
+                self.leave_shuttle(scene, boarding);
+                self.velocity = Vec2::ZERO;
+                self.suspension = Default::default();
+                self.race.reset_handling();
+            }
+            return;
+        }
         self.update_player(dt, scene, input);
         self.step_dive(
             dt,
@@ -1770,6 +1782,9 @@ impl Game {
         self.raid.lean = lean;
     }
     fn camera(&self, w: &[Block]) -> Camera3D {
+        if self.raid.driving_cart() {
+            return self.eye_camera();
+        }
         if self.motion.dive.submerged() {
             return self.dive_camera();
         }
@@ -2142,6 +2157,9 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
                 s.face([v, q, r, v], shade(n, 0.78 + 0.14 * k + 0.08 * a.sin()));
             }
         }
+    }
+    if g.raid.driving_cart() {
+        return;
     }
     g.motion.fx.draw(s, g);
     let hide_player_for_ir = g.firearms_mode() && g.raid.ir_blend() > 0.35;
@@ -3066,6 +3084,9 @@ async fn main() {
                 continue;
             }
         }
+        if g.raid.defending() {
+            g.refresh_shuttle_controls();
+        }
         #[cfg(target_arch = "wasm32")]
         if g.mode == PlayMode::Invasion
             && !g.map
@@ -3222,6 +3243,9 @@ async fn main() {
             }
             next_frame().await;
             continue;
+        }
+        if g.raid.driving_cart() && !g.map && (!hide || !shots.is_empty()) && !g.raid.finished() {
+            race::cockpit::draw(&overlay::Hud::new(&font), &g, g.velocity.length() * 3.6);
         }
         if !shots.is_empty() {
             if g.raid.extracting() && g.map {
