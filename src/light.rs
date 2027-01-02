@@ -132,6 +132,7 @@ fn campus_params() -> MaterialParams {
             UniformDesc::new("Sun", UniformType::Float4),
             UniformDesc::new("Thermal", UniformType::Float1),
             UniformDesc::new("CarContact", UniformType::Float4),
+            UniformDesc::new("ShuttleEye", UniformType::Float1),
         ],
         textures: vec![
             "Grain".into(),
@@ -657,6 +658,7 @@ impl Light {
         }
         moving.actor_view = Some(cameras);
         actors_into(&mut moving, g, cam);
+        g.raid.draw_shuttles(&mut moving, scene);
         let mut streamed = false;
         if dynamic_shadows {
             set_camera(&Camera2D {
@@ -791,6 +793,8 @@ impl Light {
             Vec4::ZERO
         };
         self.material.set_uniform("CarContact", car_contact);
+        let shuttle_eye = if g.raid.driving_cart() { 1.0f32 } else { 0.0 };
+        self.material.set_uniform("ShuttleEye", shuttle_eye);
         let player = vec4(
             origin.x,
             origin.y,
@@ -834,6 +838,7 @@ impl Light {
                 sun: source.to_array(),
                 thermal: self.prev_thermal.get(),
                 car_contact: car_contact.to_array(),
+                shuttle_eye,
             };
             campus.draw(
                 scene,

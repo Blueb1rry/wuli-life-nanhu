@@ -28,6 +28,8 @@ struct Archive {
     #[serde(default)]
     relaxed_history: Vec<Record>,
     checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plaza: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,12 +104,16 @@ impl Guard {
             {
                 return None;
             }
-            if let Some(ref data) = a.checkpoint {
-                let (wave, relaxed) = Game::checkpoint_info(data)?;
+            if let Some(mut data) = a.checkpoint {
+                slot.dirty =
+                    Game::join_guard_checkpoint(&mut data, a.plaza.as_deref(), a.revision)?;
+                let (wave, relaxed) = Game::checkpoint_info(&data)?;
                 slot.wave = Some(wave);
                 slot.relaxed = relaxed;
+                slot.checkpoint = Some(data);
+            } else if a.plaza.is_some() {
+                return None;
             }
-            slot.checkpoint = a.checkpoint;
             slot.history = a.history;
             slot.relaxed_history = a.relaxed_history;
             slot.revision = a.revision;
@@ -117,12 +123,20 @@ impl Guard {
     }
 
     fn encode(&self) -> Option<String> {
+        let revision = self.revision.wrapping_add(1);
+        let (checkpoint, plaza) = if let Some(data) = &self.checkpoint {
+            let (base, layer) = Game::split_guard_checkpoint(data, revision)?;
+            (Some(base), layer)
+        } else {
+            (None, None)
+        };
         let text = serde_json::to_string(&Archive {
             version: 1,
-            revision: self.revision.wrapping_add(1),
+            revision,
             history: self.history.clone(),
             relaxed_history: self.relaxed_history.clone(),
-            checkpoint: self.checkpoint.clone(),
+            checkpoint,
+            plaza,
         })
         .ok()?;
         (text.len() <= MAX_BYTES).then_some(text)
@@ -459,6 +473,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_plaza_migrates_once_and_old_writers_keep_the_ground_checkpoint() {
+        let full = Game::elevated_guard_fixture();
+        let old = serde_json::json!({
+            "version": 1, "revision": 26, "history": [],
+            "relaxed_history": [{"waves": 3, "kills": 35, "resumed": true}],
+            "checkpoint": full,
+        })
+        .to_string();
+        let migrating = Guard::read(Some(old.clone())).unwrap();
+        assert!(migrating.dirty);
+        assert_eq!(migrating.saved.as_ref(), Some(&old));
+        assert_eq!(migrating.pending_cash, 0);
+        let encoded = migrating.encode().unwrap();
+        let next = Guard::read(Some(encoded.clone())).unwrap();
+        assert!(!next.dirty);
+        assert_eq!(next.revision, 27);
+        assert_eq!(next.relaxed_history, migrating.relaxed_history);
+        assert_eq!(next.checkpoint.as_ref(), Some(&full));
+        let mut game = Game::default();
+        assert!(game.resume_defense(next.checkpoint.as_ref().unwrap()));
+        assert_eq!(game.defense_snapshot().as_ref(), Some(&full));
+
+        // A v1 writer knows only the flat checkpoint. Its next write omits
+        // the extension; don't reuse an earlier layout even for the same wave.
+        let mut v1: Archive = serde_json::from_str(&encoded).unwrap();
+        assert!(v1.plaza.take().is_some());
+        let base = v1.checkpoint.as_ref().unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(&full).unwrap();
+        expected.as_object_mut().unwrap().remove("field");
+        for t in expected["towers"].as_array_mut().unwrap() {
+            t.as_object_mut().unwrap().remove("lift");
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(base).unwrap(),
+            expected
+        );
+        assert!(game.resume_defense(base));
+        v1.revision += 1;
+        let flat = Guard::read(Some(serde_json::to_string(&v1).unwrap())).unwrap();
+        assert!(!flat.dirty);
+        assert_eq!(flat.checkpoint, v1.checkpoint);
+        let stored: Archive = serde_json::from_str(&flat.encode().unwrap()).unwrap();
+        assert!(stored.plaza.is_none());
+        assert_eq!(stored.checkpoint, flat.checkpoint);
+    }
+
+    #[test]
     fn legacy_history_is_local_and_new_results_keep_partial_scores() {
         let data =
             r#"{"version":1,"revision":1,"history":[{"waves":3,"kills":30,"resumed":true}]}"#;
@@ -519,7 +580,10 @@ mod tests {
         assert!(Guard::read(Some("bad json".into())).is_none());
         assert!(Guard::read(Some(" ".repeat(MAX_BYTES + 1))).is_none());
         guard.replace(Some(7), Some("{}".into()));
-        assert!(Guard::read(guard.encode()).is_none());
+        assert!(guard.encode().is_none());
+        let mut bad: Archive = serde_json::from_str(&text).unwrap();
+        bad.checkpoint = Some("{}".into());
+        assert!(Guard::read(Some(serde_json::to_string(&bad).unwrap())).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

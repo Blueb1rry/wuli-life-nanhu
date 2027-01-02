@@ -76,6 +76,20 @@
   const skills = byId('skills'), spells = byId('spells');
   const names = ['专业普攻','突击步枪','战术冲锋枪','战术霰弹枪','重型狙击步枪','加特林机枪','榴弹发射器','火箭筒','火焰喷射器'];
   let soloItem = null, itemChanged = false;
+  function shuttle(next) {
+    const old = pad.dataset.shuttle;
+    if (old === next) return;
+    if (next) pad.dataset.shuttle = next;
+    else delete pad.dataset.shuttle;
+    // Do not release a walking stick when a bus just passes by. On seat
+    // changes release every old key, including held fire and analogue turn.
+    if (old === 'drive' || next === 'drive') {
+      queued = 0;
+      firing = false;
+      byId('race-pad').setAttribute('aria-label', next === 'drive' ? '叮叮车驾驶' : '武理飞车驾驶');
+      if (enabled) queueMicrotask(cancel);
+    }
+  }
   function jumpLabel(flags) {
     if (pad.classList.contains('swimming')) return '上浮';
     return flags >= 0 && (flags & 7) ? '刹车' : '跳跃';
@@ -439,7 +453,13 @@
       // Drop all held pedals before a quiz, finish, or return to walking.
       // Read-only steering query. No key events, camera input or HUD mutations.
       if (flags === -26) return enabled && mode === 1 &&
-        (pad.dataset.race === 'grid' || pad.dataset.race === 'run') ? raceAxis : 0;
+        (pad.dataset.race === 'grid' || pad.dataset.race === 'run' || pad.dataset.shuttle === 'drive') ? raceAxis : 0;
+      // Shuttle seats and race phases are distinct. The inactive race still
+      // sends -20 while defending, including when the shuttle is moving.
+      if (flags === -31 || flags === -29 || flags === -30) {
+        shuttle(flags === -30 ? 'drive' : flags === -29 ? 'near' : undefined);
+        return enabled ? 1 : 0;
+      }
       if (flags <= -20 && flags >= -28) {
         // -26 is the read-only axis query handled above.
         const phase = ['', 'grid', 'run', 'brief', 'quiz', 'finish', null, 'impact', 'crash'][-20 - flags];
@@ -493,6 +513,7 @@
       const result = resultState(flags);
       const solo = raid && !!(flags & 32);
       const defense = solo && !!(flags & 16);
+      if (!defense || result || flags & 15) shuttle(undefined);
       if (solo !== pad.classList.contains('solo') || defense !== pad.classList.contains('defense')) {
         showExtras(false);
         pad.classList.toggle('solo', solo);

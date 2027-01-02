@@ -4,6 +4,8 @@ use super::*;
 mod arsenal;
 mod blades;
 mod hands;
+mod portrait;
+pub(crate) use portrait::depot_actor;
 mod sleeve;
 mod sniper;
 mod song_clouds;
@@ -1173,6 +1175,16 @@ fn fp_basis(raid: &Raid, view: Option<ViewBasis>) -> ViewBasis {
     })
 }
 
+fn field_grips(id: usize) -> Option<(Vec3, Vec3)> {
+    Some(match id {
+        23 => (vec3(0., -0.054, 0.201), vec3(0., 0.012, -0.271)),
+        24 => (vec3(0., -0.067, 0.087), vec3(0., -0.06, -0.4)),
+        12 => (vec3(0., -0.06, 0.14), vec3(0., -0.045, -0.115)),
+        31 => (vec3(0., -0.065, 0.199), vec3(0., 0.002, -0.369)),
+        _ => return None,
+    })
+}
+
 pub(super) fn compute_weapon_pose(
     raid: &Raid,
     kind: FirearmKind,
@@ -1187,13 +1199,9 @@ pub(super) fn compute_weapon_pose(
     let (_, _, muzzle_loc) = kind.fp_pose();
     let gun = raid.gun_id(kind);
     let muzzle_loc = gun.map_or(muzzle_loc, arsenal::field::tip);
-    let (gr_loc, gl_base) = match gun {
-        Some(23) => (vec3(0., -0.054, 0.201), vec3(0., 0.012, -0.271)),
-        Some(24) => (vec3(0., -0.067, 0.087), vec3(0., -0.06, -0.4)),
-        Some(12) => (vec3(0., -0.06, 0.14), vec3(0., -0.045, -0.115)),
-        Some(31) => (vec3(0., -0.065, 0.199), vec3(0., 0.002, -0.369)),
-        _ => kind.grip_locals(),
-    };
+    let (gr_loc, gl_base) = gun
+        .and_then(field_grips)
+        .unwrap_or_else(|| kind.grip_locals());
     let optic = match gun {
         Some(12) => Some(vec3(0., 0.191, 0.115)),
         Some(24) => Some(vec3(0., 0.176, -0.11)),

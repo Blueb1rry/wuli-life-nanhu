@@ -3389,6 +3389,9 @@ impl Raid {
         self.sway = self.sway.lerp(target, 1. - (-14. * dt).exp());
     }
     fn recover_recoil(&mut self, dt: f32) {
+        if self.recover_sortie_kick(dt) {
+            return;
+        }
         if self.muzzle_flash <= 0. && self.recoil_recover > 0. {
             let settle = if self.recoil_recover < 0.00005 {
                 self.recoil_recover
@@ -4535,32 +4538,34 @@ impl Raid {
         let ads_k = ease(self.ads);
         let ir_k = ease(self.ir_blend);
         let zoom_damp = (1.0 / self.ir_zoom.max(1.0)).clamp(0.22, 1.0);
-        let kick = match model {
-            Some(0..=7) => 0.065,
-            Some(8 | 9) => 0.154,
-            Some(17..=20) => 0.158,
-            Some(21..=22) => 0.083,
-            Some(23..=29) => 0.094,
-            Some(32..=33) => 0.122,
-            _ => kind.recoil_kick(),
-        };
-        self.recoil_z = (self.recoil_z + kick * (0.58 - 0.24 * ads_k)).min(0.11);
-        self.recoil_pitch = (self.recoil_pitch + kick * (0.62 - 0.44 * ads_k)).min(0.14);
-        self.recoil_roll = (self.recoil_roll
-            + self.rand_signed() * kick * 0.16 * (1.0 - 0.85 * ads_k))
-            .clamp(-0.04, 0.04);
-        // Keep optical ADS & IR scopes steady instead of violently whipping the camera pitch.
-        let opt_damp = (1.0 - 0.78 * ads_k) * (1.0 - (1.0 - zoom_damp) * 0.75 * ir_k);
-        // Only apply what the recovery can unwind, even during sustained fire.
         let sniper = matches!(model, Some(30 | 31));
-        let impulse = if sniper {
-            0.054 - 0.041 * ads_k
-        } else {
-            kick * 0.17 * opt_damp
-        };
-        let cam_kick = impulse.min((0.115 - self.recoil_recover).max(0.));
-        self.pending_pitch_kick -= cam_kick;
-        self.recoil_recover += cam_kick;
+        let roll = self.rand_signed();
+        if !self.sortie_kick(model, ads_k, roll) {
+            let kick = match model {
+                Some(0..=7) => 0.065,
+                Some(8 | 9) => 0.154,
+                Some(17..=20) => 0.158,
+                Some(21..=22) => 0.083,
+                Some(23..=29) => 0.094,
+                Some(32..=33) => 0.122,
+                _ => kind.recoil_kick(),
+            };
+            self.recoil_z = (self.recoil_z + kick * (0.58 - 0.24 * ads_k)).min(0.11);
+            self.recoil_pitch = (self.recoil_pitch + kick * (0.62 - 0.44 * ads_k)).min(0.14);
+            self.recoil_roll =
+                (self.recoil_roll + roll * kick * 0.16 * (1.0 - 0.85 * ads_k)).clamp(-0.04, 0.04);
+            // Keep optical ADS & IR scopes steady instead of violently whipping the camera pitch.
+            let opt_damp = (1.0 - 0.78 * ads_k) * (1.0 - (1.0 - zoom_damp) * 0.75 * ir_k);
+            // Only apply what the recovery can unwind, even during sustained fire.
+            let impulse = if sniper {
+                0.054 - 0.041 * ads_k
+            } else {
+                kick * 0.17 * opt_damp
+            };
+            let cam_kick = impulse.min((0.115 - self.recoil_recover).max(0.));
+            self.pending_pitch_kick -= cam_kick;
+            self.recoil_recover += cam_kick;
+        }
         if kind == FirearmKind::Shotgun {
             self.pump_anim = 1.0;
         }
@@ -4620,12 +4625,15 @@ impl Raid {
             FirearmKind::Flamethrower => (2, 0.11, 27., 0.62),
         };
         let (pellets, base_spread, spd, life) = if let Some((id, g)) = model.zip(profile) {
-            // Armoury shots fly faster but retain their previous maximum range.
+            // The Boxue roof is ~154 m from the library steps. Give the guard
+            // MP7 the rifles' reach, retaining its speed, spread and damage.
+            let rifle_range = 154. * 1.15;
             let (speed, range) = match id {
                 0..=9 => (400., 120. * 0.85),
+                12 if self.defending() => (450., rifle_range),
                 10..=16 => (450., 120. * 0.85),
                 17..=20 => (380., 108. * 0.55),
-                21..=29 => (650., 154. * 1.15),
+                21..=29 => (650., rifle_range),
                 30..=33 => (900., 225. * 1.65),
                 34 => (80., 80. * 0.085),
                 _ => (spd, spd * life),

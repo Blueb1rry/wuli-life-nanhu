@@ -152,3 +152,74 @@ fn counter_hands_off_a_single_leader_with_no_score_or_wave_skip() {
     );
     assert_eq!(d.score(0).cleared, 20);
 }
+
+fn aimed_round(r: &mut Raid, id: usize, at: Vec3, fps: u32) {
+    let mut a = crate::armory::Armory::default();
+    a.borrow_gun(id);
+    r.apply_kit(a.defense_bag());
+    let k = WEAPONS[crate::armory::slot(id)];
+    r.equipped_firearm = Some(k);
+    r.player_first_person = true;
+    r.aim_assist = false;
+    r.player_airborne = false;
+    r.speed = 0.;
+    r.ads = 1.;
+    r.equip_anim = 1.;
+    r.aim_cam_pos = xyz(r.player, r.player_eye_h);
+    r.aim_cam_fwd = (at - r.aim_cam_pos).normalize();
+    r.player_pitch = -r.aim_cam_fwd.y.asin() - 0.06;
+    r.player_yaw = r.aim_cam_fwd.x.atan2(r.aim_cam_fwd.z);
+    assert_eq!(r.gun_id(k), Some(id));
+    r.fire_firearm(k);
+    if id == 12 {
+        let p = r.firearm_projs.last().unwrap();
+        assert!((p.vel.length() - 450.).abs() < 0.001);
+        assert!((p.vel.length() * p.life - 177.1).abs() < 0.001);
+    }
+    for _ in 0..fps {
+        r.step_firearms(1. / fps as f32, 80);
+    }
+    assert!(r.firearm_projs.is_empty());
+}
+
+#[test]
+fn library_loadout_can_stagger_the_rooftop_from_the_steps() {
+    for id in [31, 23, 24, 12] {
+        for fps in [30, 120] {
+            let mut r = raid(10);
+            defense(&mut r).field = field::Field::layout(0);
+            for _ in 0..31 {
+                r.step_roof(0.1);
+            }
+            let at = r.lookout().unwrap().upper_point(vec3(0., 15.5, 5.2));
+            aimed_round(&mut r, id, at, fps);
+            let d = defense(&mut r);
+            assert!(d.roof.stagger > 0. || d.roof.out > 0., "gun {id} fps {fps}");
+        }
+    }
+}
+
+#[test]
+fn mp7_obeys_the_ground_mother_shield() {
+    for distance in [40., 55.] {
+        let mut r = raid(20);
+        let d = defense(&mut r);
+        d.field = field::Field::layout(0);
+        d.counter = true;
+        d.cleared = 20;
+        d.launch();
+        for _ in 0..32 {
+            r.advance_defense(0.1, None, 80);
+        }
+        let (id, rig) = r.leader_rig().unwrap();
+        let at = rig.upper_point(vec3(0., 15.5, 5.2));
+        let f = r.mini_frogs.iter().find(|f| f.id == id).unwrap();
+        let hp = f.hp;
+        r.player = f.pos + pt(0., distance);
+        r.player_h = floor(r.player);
+        r.player_eye_h = r.player_h + 1.64;
+        aimed_round(&mut r, 12, at, 60);
+        let after = r.mini_frogs.iter().find(|f| f.id == id).unwrap().hp;
+        assert_eq!(after < hp, distance <= 48.);
+    }
+}

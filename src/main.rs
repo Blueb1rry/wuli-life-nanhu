@@ -798,9 +798,11 @@ impl Game {
         let prev_h = self.h;
         let grounded = self.motion.grounded;
         if self.raid.defending() && self.shuttle_input(dt, input) {
+            let boarding = self.raid.shuttle_boarding();
             self.step_mode(dt, scene, input);
             // A stop may be destroyed, or planning may begin while still seated.
             if !self.raid.driving_cart() {
+                self.leave_shuttle(scene, boarding);
                 self.velocity = Vec2::ZERO;
                 self.suspension = Default::default();
                 self.race.reset_handling();
@@ -3080,6 +3082,9 @@ async fn main() {
                 next_frame().await;
                 continue;
             }
+        }
+        if g.raid.defending() {
+            g.refresh_shuttle_controls();
         }
         #[cfg(target_arch = "wasm32")]
         if g.mode == PlayMode::Invasion

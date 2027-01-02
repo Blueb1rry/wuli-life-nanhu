@@ -11,6 +11,7 @@ pub(in crate::invasion::extraction::defense) struct Detour {
 }
 struct Trip {
     start: Vec2,
+    return_via: Vec<Vec2>,
     end: Vec2,
     left: f32,
     lure: bool,
@@ -25,10 +26,17 @@ impl Detour {
         self.speaker = None;
         let trip = self.trip.get_or_insert(Trip {
             start: from,
+            return_via: Vec::new(),
             end: from,
             left: 0.,
             lure: false,
         });
+        // Retrace the impact segment before the diversion. A direct line
+        // from the landing to the lane could clip the corner of a wall.
+        let next = trip.return_via.last().copied().unwrap_or(trip.start);
+        if from.distance_squared(next) > 0.000001 {
+            trip.return_via.push(from);
+        }
         trip.left = 0.;
     }
 
@@ -71,14 +79,22 @@ impl Detour {
         if distance < 0. {
             t.left = 0.;
         }
-        let delta = if t.left > 0. { t.end } else { t.start } - f.pos;
+        let target = if t.left > 0. {
+            t.end
+        } else {
+            t.return_via.last().copied().unwrap_or(t.start)
+        };
+        let delta = target - f.pos;
         let step = delta.clamp_length_max(distance.abs());
         f.pos += step;
         turn(f, step, dt);
         f.hop_phase += dt * 8.;
         f.y = f.hop_phase.sin().abs() * step.length().min(0.34);
         if t.left == 0. && delta.length_squared() <= distance * distance {
-            self.reset(&mut f.pos);
+            f.pos = target;
+            if t.return_via.pop().is_none() {
+                self.reset(&mut f.pos);
+            }
         }
         true
     }
@@ -182,6 +198,7 @@ impl Runner {
         }
         self.detour.trip = Some(Trip {
             start: f.pos,
+            return_via: Vec::new(),
             end,
             left,
             lure,
@@ -208,4 +225,28 @@ fn open(field: &field::Field, towers: &[Tower], from: Vec2, to: Vec2, radius: f3
             .filter(|b| b.p.distance_squared(from) < (b.contact_radius() + 19.).powi(2))
             .flat_map(Tower::solids)
             .all(clear)
+}
+
+#[test]
+fn impacts_during_a_diversion_retrace_the_clear_segments_in_reverse() {
+    let mut d = Defense::new();
+    d.begin();
+    let mut actors = Vec::new();
+    let mut next = 1;
+    d.spawn(0., &mut actors, &mut next);
+    let f = &mut actors[0];
+    let detour = &mut d.runners[0].detour;
+    let lane = pt(10., -145.);
+    let corner = lane + Vec2::X * 3.;
+    let second = corner + Vec2::Y * 3.;
+    detour.landing(lane);
+    detour.landing(corner);
+    detour.landing(second);
+    detour.landing(second);
+    f.pos = second + Vec2::X * 2.;
+    for target in [second, corner, lane] {
+        assert!(detour.travel(f, 3., 0.03));
+        assert_eq!(f.pos, target);
+    }
+    assert!(!detour.off_route());
 }

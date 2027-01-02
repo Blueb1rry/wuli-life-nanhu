@@ -240,6 +240,19 @@ async function run(browser,origin,host){
       touch.state(-14);touch.state(-16);
       checks.push(!skip.hidden && !dive.getClientRects().length && up.textContent==='跳跃');
       touch.state(-17);
+      // Shuttle seat, ordinary bike and inactive race messages coexist.
+      const board=document.querySelector('#shuttle-board'),exit=document.querySelector('#shuttle-exit');
+      const steer=document.querySelector('#race-stick'),fire=document.querySelector('#fire');
+      const pedal=code=>document.querySelector('#race-pad [data-code="'+code+'"]');
+      touch.state(112);touch.state(-29);touch.state(-20);
+      checks.push(board.dataset.code==='KeyE' && hit(board) && hit(fire) && !exit.getClientRects().length);
+      touch.state(-10);checks.push(hit(action) && hit(board));touch.state(-11);
+      touch.state(-30);touch.state(-20);touch.state(112);
+      checks.push(exit.dataset.code==='KeyE' && [exit,steer,...['KeyW','KeyS','Space','Escape'].map(pedal)].every(hit));
+      checks.push([board,fire,up,...['ShiftLeft','KeyR','Backspace'].map(pedal)].every(b=>!b.getClientRects().length));
+      touch.mode(7);checks.push(!exit.getClientRects().length && !steer.getClientRects().length);touch.mode(1);
+      touch.state(-29);checks.push(hit(board) && hit(fire) && !exit.getClientRects().length);
+      touch.state(-31);checks.push(!board.getClientRects().length);
       for(const flags of [64,96,112]){
         touch.state(-11);touch.state(flags);
         checks.push(!action.getClientRects().length);

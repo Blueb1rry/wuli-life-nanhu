@@ -40,6 +40,7 @@ mod kit;
 #[cfg(not(target_arch = "wasm32"))]
 mod movement_preview;
 mod pace;
+mod recoil;
 mod sniper;
 mod waves;
 pub(super) use hall::{ACTOR_CAP, floor};
@@ -89,6 +90,7 @@ pub(super) struct Sortie {
     hall: Option<hall::Hall>,
     defense: Option<defense::Defense>,
     sniper: Sniper,
+    burst: recoil::Burst,
     kit: kit::FieldKit,
     blade: blade::Blade,
     // Stable actor ID and remaining stagger + immunity. Never saved between waves.
@@ -118,6 +120,7 @@ impl Sortie {
             hall: None,
             defense: None,
             sniper: Default::default(),
+            burst: Default::default(),
             kit: Default::default(),
             blade: Default::default(),
             blade_staggers: Vec::new(),

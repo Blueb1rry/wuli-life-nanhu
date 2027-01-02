@@ -983,6 +983,8 @@ impl Menu {
             (Extraction, "skin-detail.png"),
             (Extraction, "blade-fit.png"),
             (Extraction, "original.png"),
+            (Extraction, "depot-awp.png"),
+            (Extraction, "shop-awp.png"),
             (About, "about.png"),
             (Workshop(PlayMode::Sightseeing), "workshop.png"),
             (Notice(None, PlayMode::Daily), "character.png"),

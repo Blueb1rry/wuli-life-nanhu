@@ -211,9 +211,6 @@ impl Defense {
                 b.draw_integrity(s, pos, player);
             }
         }
-        if self.break_time == 0. {
-            self.fleet.draw(s);
-        }
         self.crew_fx(s, actors, t);
         self.roof.draw(s, t);
         self.warning(s, actors, player, t);

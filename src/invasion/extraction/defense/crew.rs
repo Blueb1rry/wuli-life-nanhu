@@ -63,9 +63,12 @@ impl Raid {
             return pose;
         };
         pose.fury = d.roof.fury();
-        if let Some(Crew::Drop { age, .. }) =
-            d.runners.iter().find(|r| r.id == f.id).map(|r| r.crew)
-        {
+        let Some(r) = d.runners.iter().find(|r| r.id == f.id) else {
+            return pose;
+        };
+        if let Some(rotation) = r.impulse.cart_rotation() {
+            pose.roll(rotation);
+        } else if let Crew::Drop { age, .. } = r.crew {
             let t = age - FLIGHT;
             let angle = if t < 0. {
                 3.5 * PI * (age / FLIGHT)

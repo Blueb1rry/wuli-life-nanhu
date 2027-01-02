@@ -1,5 +1,5 @@
-//! Shuttle routes stay on the paved square, ending at the foot of the
-//! library stairs. Unlike runners, carts cannot vault or break a barrier.
+//! Advisory parking paths for empty shuttles and landing checks for
+//! solid runners. Neither driving nor collecting uses this grid.
 use super::*;
 use crate::traversal::Solid;
 use std::{cell::RefCell, collections::HashMap};

@@ -119,11 +119,32 @@ impl Game {
             r.mini_frogs.retain(|f| hall::inside(f.pos));
             d.visited = true;
         }
-        if idx == 41 || idx == 42 {
+        if idx == 41 || idx == 42 || (44..48).contains(&idx) {
             r.mini_frogs.clear();
             d.towers.push(Tower::new(9, pt(0., -174.), 0.));
             d.launch();
             d.visited = true;
+            if idx >= 44 {
+                let z = [-148.2, -146.1, -144.3, -147.0][idx - 44];
+                let pos = pt(0., z);
+                r.place_shuttle_photo(pos, 0.);
+                self.motion.grounded = true;
+                if idx == 47 {
+                    self.p = pos;
+                    self.h = floor(pos);
+                    assert!(self.shuttle_drive(0.01, true, 1., 0., false));
+                    self.raid.player_in_vehicle = true;
+                    return self.sortie_camera(scene);
+                }
+                self.p = pt(-6., -149.);
+                self.h = floor(self.p);
+                self.yaw = 2.05;
+                let mut cam = self.sortie_camera(scene);
+                cam.position = vec3(-6., 2.48, -149.4);
+                cam.target = vec3(0., 1.09, -145.95);
+                cam.fovy = 0.77;
+                return cam;
+            }
             let seat = d.fleet.start_position().unwrap();
             self.p = seat + pt(-1., 0.);
             self.h = floor(self.p);

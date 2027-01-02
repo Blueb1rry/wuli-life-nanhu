@@ -44,7 +44,7 @@ async function run(browser,origin,width,height) {
   const depot = async () => {await hit(244,575,486);await menu('depot');await shot('depot');};
   const read = () => page.evaluate(key=>localStorage.getItem(key),bank);
   const tap = async selector => {await page.tap(selector);await wait();};
-  const purchase = () => hit(566,369,1058);
+  const purchase = () => hit(939,256,1058);
   try {
     await load();await enter();await depot();
     assert.equal(await read(),null);

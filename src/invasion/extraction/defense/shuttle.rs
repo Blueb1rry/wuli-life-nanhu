@@ -2,6 +2,7 @@
 use super::*;
 mod impact;
 mod nav;
+mod phase;
 pub(super) use impact::Motion;
 
 #[derive(Default)]
@@ -10,6 +11,8 @@ pub(super) struct Fleet {
     cars: Vec<Cart>,
     sites: usize,
     driver: Option<usize>,
+    board_prompt: bool,
+    boarded: Option<(Vec2, f32)>,
 }
 struct Cart {
     site: Vec2,
@@ -20,8 +23,8 @@ struct Cart {
     level: u8,
     path: Vec<Vec2>,
     target: Option<Vec2>,
-    // A porter covers the last few metres at stairs, inside and behind walls.
-    relay: Option<(Vec2, f32)>,
+    chase: Option<u32>,
+    coast: f32,
     cooldown: f32,
 }
 
@@ -32,6 +35,8 @@ fn forward(yaw: f32) -> Vec2 {
 impl Fleet {
     pub(super) fn park(&mut self) {
         self.driver = None;
+        self.board_prompt = false;
+        self.boarded = None;
         self.cars.clear();
     }
     pub(super) fn deploy(&mut self, field: &field::Field, towers: &[Tower]) {
@@ -42,10 +47,13 @@ impl Fleet {
         }
         self.nav.rebuild(field, towers);
         for b in towers.iter().filter(|b| b.kind == 9) {
-            let p = self.nav.nearest(b.p);
-            if !self.nav.clear(p, p) {
-                continue;
-            }
+            // A parking suggestion, never a movement boundary.
+            let bay = self.nav.nearest(b.p);
+            let p = if bay.distance_squared(b.p) <= 64. {
+                bay
+            } else {
+                b.p
+            };
             self.cars.push(Cart {
                 site: b.p,
                 home: p,
@@ -55,16 +63,10 @@ impl Fleet {
                 level: b.level,
                 path: Vec::new(),
                 target: None,
-                relay: None,
+                chase: None,
+                coast: 0.,
                 cooldown: 0.,
             });
-        }
-    }
-    pub(super) fn draw(&self, s: &mut Scene) {
-        for (i, c) in self.cars.iter().enumerate() {
-            if self.driver != Some(i) {
-                art::ding_cart(s, c.p, floor(c.p), c.yaw, c.level, false);
-            }
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -82,7 +84,15 @@ impl Fleet {
             .min_by(|(_, a), (_, b)| a.p.distance_squared(p).total_cmp(&b.p.distance_squared(p)))
             .map(|(i, _)| i)
     }
-    fn tick(&mut self, dt: f32, loot: &[Loot], boost: u8, field: &field::Field, towers: &[Tower]) {
+    fn tick(
+        &mut self,
+        dt: f32,
+        loot: &[Loot],
+        mut prey: Vec<(u32, Vec2)>,
+        boost: u8,
+        field: &field::Field,
+        towers: &[Tower],
+    ) {
         if self.cars.is_empty() {
             return;
         }
@@ -90,7 +100,7 @@ impl Fleet {
         if self.sites != towers.len() {
             self.sites = towers.len();
             // A demolished stop cannot keep collecting. A driver is safely
-            // dropped on the previously passable road when its stop is lost.
+            // placed on foot when its stop is lost.
             for i in (0..self.cars.len()).rev() {
                 if !towers
                     .iter()
@@ -117,49 +127,72 @@ impl Fleet {
                 continue;
             }
             c.cooldown -= dt;
-            if let Some((p, time)) = &mut c.relay {
-                if targets.contains(p) {
-                    *time -= dt;
-                    targets.retain(|v| v != p);
-                    continue;
-                }
-                c.relay = None;
-            }
-            if c.target.is_some_and(|p| !targets.contains(&p))
-                || (c.target.is_none() && !targets.is_empty())
-            {
-                c.path.clear();
+            if c.target.is_some_and(|p| !targets.contains(&p)) {
+                c.target = None;
                 c.cooldown = 0.;
-                c.target = None;
             }
-            if c.path.is_empty() && c.cooldown <= 0. {
+            if c.target.is_none() && !targets.is_empty() {
+                c.path.clear();
+                c.target = targets
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.distance_squared(c.p).total_cmp(&b.distance_squared(c.p)));
+            }
+            // Carry the post-impact momentum through the target instead
+            // of stopping and spinning on the spot. Loot still interrupts.
+            if c.coast > 0. && c.target.is_none() {
+                let edge = pt(609., 779.);
+                c.p = (c.p + forward(c.yaw) * c.speed * dt.min(c.coast)).clamp(-edge, edge);
+                c.speed = (c.speed - 4. * dt).max(0.);
+                c.coast -= dt;
+                continue;
+            }
+            c.coast = 0.;
+            let mut aim = None;
+            if c.target.is_some() {
+                c.chase = None;
+            } else if !prey.is_empty() {
+                // Stay committed to a moving target instead of oscillating
+                // between equally close runners. Other buses look elsewhere.
+                let (k, &(id, p)) = prey
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (id, p))| {
+                        let d = *p - c.p;
+                        let cost =
+                            d.length() + 4. * (1. - d.normalize_or_zero().dot(forward(c.yaw)));
+                        (Some(*id) != c.chase, (cost * 100.) as i32)
+                    })
+                    .unwrap();
+                prey.swap_remove(k);
+                c.chase = Some(id);
+                c.path.clear();
+                // Aim past the runner to keep speed through contact.
+                let dir = (p - c.p).try_normalize().unwrap_or_else(|| forward(c.yaw));
+                aim = Some(p + dir * 3.);
+            } else {
+                c.chase = None;
+            }
+            if let Some(goal) = c.target {
+                // A pile needs only one bus. Ignore walls, lanes and stair access.
+                targets.retain(|&v| v != goal);
+            } else if aim.is_none()
+                && c.path.is_empty()
+                && c.cooldown <= 0.
+                && c.p.distance_squared(c.home) > 1.
+            {
+                // Empty shuttles prefer the road home if it connects, but never
+                // stop at the grid edge, or get stranded by a closed defense line.
                 c.cooldown = 0.45;
-                c.target = None;
-                if let Some(&p) = targets.iter().find(|&&v| self.nav.connected_pickup(c.p, v)) {
-                    c.speed = 0.;
-                    c.relay = Some((p, c.p.distance(p) / 14.));
-                    targets.retain(|&v| v != p);
-                    continue;
-                }
-                if targets.is_empty() {
-                    if c.p.distance_squared(c.home) > 1. {
-                        c.path = self.nav.route(c.p, &[c.home]);
-                    }
-                } else {
-                    c.path = self.nav.route(c.p, &targets);
-                    if let Some(&end) = c.path.last() {
-                        c.target = targets
-                            .iter()
-                            .copied()
-                            .find(|&p| self.nav.connected_pickup(end, p));
-                    }
+                c.path = self.nav.route(c.p, &[c.home]);
+                if !c.path.last().is_some_and(|&p| {
+                    self.nav.connected_pickup(p, c.home) && p.distance_squared(c.home) < 1.
+                }) {
+                    c.path = vec![c.home];
                 }
                 c.path.reverse();
             }
-            if let Some(goal) = c.target {
-                targets.retain(|&v| v != goal);
-            }
-            if let Some(&wp) = c.path.last() {
+            if let Some(wp) = c.target.or(aim).or_else(|| c.path.last().copied()) {
                 let d = wp - c.p;
                 let angle = d.x.atan2(d.y) - c.yaw;
                 let turn = angle.sin().atan2(angle.cos());
@@ -171,11 +204,6 @@ impl Fleet {
                 c.yaw = d.x.atan2(d.y);
                 c.speed = (c.speed + dt * 10.).min(8. + c.level as f32 * 1.5 + boost as f32);
                 let next = c.p + d.clamp_length_max(c.speed * dt);
-                if !self.nav.clear(c.p, next) {
-                    c.speed = 0.;
-                    c.path.clear();
-                    continue;
-                }
                 c.p = next;
                 if next.distance_squared(wp) < 0.001 {
                     c.path.pop();
@@ -190,10 +218,10 @@ impl Fleet {
 
 impl Defense {
     pub(in crate::invasion::extraction) fn cart_collects(&self, p: Vec2) -> bool {
-        self.fleet.cars.iter().any(|c| {
-            c.p.distance_squared(p) < (3.6 + c.level as f32).powi(2)
-                || c.relay.is_some_and(|(at, t)| t <= 0. && at == p)
-        })
+        self.fleet
+            .cars
+            .iter()
+            .any(|c| c.p.distance_squared(p) < (3.6 + c.level as f32).powi(2))
     }
 }
 
@@ -206,25 +234,129 @@ impl Raid {
             return;
         };
         if let Some(d) = &mut s.defense {
-            d.fleet.tick(dt, &s.loot, d.bonuses[5], &d.field, &d.towers);
+            if d.fleet.cars.is_empty() {
+                return;
+            }
+            let prey = if d.loot_time <= 0. && !d.runners.is_empty() {
+                let active: std::collections::HashSet<_> = d
+                    .runners
+                    .iter()
+                    .filter(|r| {
+                        r.mass() < 3.
+                            && r.hold_factor() > 0.
+                            && r.perch == 0.
+                            && !r.crew.busy()
+                            && !r.airborne_cart()
+                            && r.impulse.immune <= 0.
+                    })
+                    .map(|r| r.id)
+                    .collect();
+                self.mini_frogs
+                    .iter()
+                    .filter(|f| f.hp > 0. && !f.elite && f.y < 1.25 && active.contains(&f.id))
+                    .map(|f| (f.id, f.pos))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            d.fleet
+                .tick(dt, &s.loot, prey, d.bonuses[5], &d.field, &d.towers);
         }
+    }
+    pub(crate) fn shuttle_boarding(&self) -> Option<(Vec2, f32)> {
+        self.fleet()?.boarded
     }
     pub(crate) fn driving_cart(&self) -> bool {
         self.fleet().and_then(Fleet::seat).is_some()
     }
     pub(in crate::invasion::extraction) fn cart_hint(&self) -> Option<String> {
-        let fleet = self.fleet()?;
-        if fleet.seat().is_some() || controls::touch_screen() || self.ads_toggled || self.ads > 0.1
-        {
-            return None;
-        }
-        fleet
-            .nearby(self.player, self.player_h)
-            .map(|_| "E  驾驶叮叮车".into())
+        (self.fleet()?.board_prompt && !controls::touch_screen()).then(|| "E  驾驶叮叮车".into())
     }
 }
 
 impl Game {
+    pub(crate) fn leave_shuttle(&mut self, scene: &Scene, boarding: Option<(Vec2, f32)>) {
+        // Check both static world geometry and the current player-built line.
+        // Forced exits (station destruction or planning) follow the same rules.
+        let center = self.p;
+        for (p, h) in [
+            (center, floor(center)),
+            boarding.unwrap_or((center, floor(center))),
+        ] {
+            self.p = p;
+            self.h = h;
+            self.nearby_solids(scene);
+            for ring in 0..=22 {
+                let count = (ring * 6).max(1);
+                for i in 0..count {
+                    let a = i as f32 * 2. * PI / count as f32;
+                    let q = p + Vec2::from_angle(a) * (0.55 * ring as f32);
+                    let y = if ring == 0 { h } else { floor(q) };
+                    if q.x.abs() < 609.
+                        && q.y.abs() < 779.
+                        && self
+                            .motion
+                            .solids
+                            .iter()
+                            .all(|s| !s.overlaps(q, 0.34, y, y + 1.8))
+                    {
+                        self.p = q;
+                        self.h = y;
+                        self.vy = 0.;
+                        self.motion.grounded = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Both the interaction prompt and the actual E press must see a player
+    // on foot. A shared bike is still owned during its dismount animation.
+    fn boardable_shuttle(&self) -> Option<usize> {
+        let fleet = self.raid.fleet()?;
+        if fleet.driver.is_some()
+            || self.current_vehicle().is_some()
+            || self.scooter
+            || self.vehicle_action_active()
+            || self.vehicle_pending.is_some()
+            || self.borrowed.is_some()
+            || self.bird
+            || self.race.active
+            || self.event_active()
+            || self.motion.crash.knocked()
+            || !self.motion.grounded
+            || !self.motion.can_ride()
+            || self.motion.dive.submerged()
+            || self.raid.dropping()
+            || self.raid.finished()
+            || self.raid.planning()
+            || self.raid.ads_toggled
+            || self.raid.ads >= 0.1
+        {
+            return None;
+        }
+        fleet.nearby(self.p, self.h)
+    }
+
+    pub(crate) fn refresh_shuttle_controls(&mut self) {
+        let nearby = self.boardable_shuttle().is_some();
+        if let Some(d) = self.raid.sortie.as_mut().and_then(|s| s.defense.as_mut()) {
+            d.fleet.board_prompt = nearby;
+        }
+        // Do not overwrite the packed raid magazine or borrow the race phase.
+        #[cfg(target_arch = "wasm32")]
+        controls::nanhu_touch(
+            if self.raid.driving_cart() && !self.raid.finished() && !self.raid.planning() {
+                -30
+            } else if nearby {
+                -29
+            } else {
+                -31
+            },
+        );
+    }
+
     pub(crate) fn shuttle_input(&mut self, dt: f32, input: &controls::Controls) -> bool {
         let toggle = controls::command_pressed(KeyCode::E);
         let (gas, steer, brake) = if self.raid.driving_cart() || toggle {
@@ -243,10 +375,11 @@ impl Game {
         steer: f32,
         brake: bool,
     ) -> bool {
-        let can_board = self.motion.grounded
-            && self.motion.mantle_phase().is_none()
-            && !self.raid.ads_toggled
-            && self.raid.ads < 0.1;
+        let seat = if toggle {
+            self.boardable_shuttle()
+        } else {
+            None
+        };
 
         let Some(d) = self.raid.sortie.as_mut().and_then(|s| s.defense.as_mut()) else {
             return false;
@@ -267,9 +400,7 @@ impl Game {
                 self.head_pitch = 0.;
                 return true;
             }
-            if can_board {
-                fleet.driver = fleet.nearby(self.p, self.h);
-            }
+            fleet.driver = seat;
         }
         let Some(i) = fleet.driver else {
             return false;
@@ -283,8 +414,10 @@ impl Game {
             self.chase.reset();
             self.race.reset_handling();
             c.path.clear();
-            c.relay = None;
+            fleet.boarded = Some((self.p, self.h));
             c.target = None;
+            c.chase = None;
+            c.coast = 0.;
             self.raid.cancel_weapon_actions();
         } else {
             // Keep the lateral grip and slip from the race simulation. The
@@ -306,13 +439,10 @@ impl Game {
                 .unwrap()
                 .fleet;
             let c = &mut fleet.cars[i];
-            let next = c.p + self.velocity * step;
-            if fleet.nav.clear(c.p, next) {
-                c.p = next;
-            } else {
-                self.race.chassis.impact = (self.velocity.length() / 16.).min(1.);
-                self.velocity = Vec2::ZERO;
-            }
+            // Only the shared world limits apply. Never use a navigation
+            // clearance margin to constrain driver input or trigger impact.
+            let edge = pt(609., 779.);
+            c.p = (c.p + self.velocity * step).clamp(-edge, edge);
             c.yaw = PI - self.face;
             c.speed = self
                 .velocity
@@ -343,6 +473,7 @@ mod tests {
         let mut g = Game::default();
         g.deploy_defense(0);
         let s = g.raid.sortie.as_mut().unwrap();
+        s.landing = None;
         let d = s.defense.as_mut().unwrap();
         d.field = field::Field::layout(0);
         d.towers.push(Tower::new(9, pt(0., -174.), 0.));
@@ -351,6 +482,96 @@ mod tests {
         g.h = floor(g.p);
         g.motion.grounded = true;
         g
+    }
+
+    #[test]
+    fn boarding_and_prompts_require_unmounted_feet() {
+        let mut g = deployed();
+        let rejected = |g: &mut Game| {
+            g.refresh_shuttle_controls();
+            assert!(g.raid.cart_hint().is_none());
+            assert!(!g.shuttle_drive(0.05, true, 1., 0., false));
+            assert!(!g.raid.driving_cart());
+        };
+        g.bike = true;
+        rejected(&mut g);
+        g.scooter = true;
+        rejected(&mut g);
+        g.scooter = false;
+        g.bike = false;
+        g.driving = true;
+        rejected(&mut g);
+        g.driving = false;
+        g.bird = true;
+        rejected(&mut g);
+        g.bird = false;
+        g.motion.grounded = false;
+        rejected(&mut g);
+        g.motion.grounded = true;
+        g.begin_vehicle_action(VehicleKind::Bike, true);
+        rejected(&mut g);
+        g.step_vehicle_action(1.);
+        assert!(g.bike);
+        g.begin_vehicle_action(VehicleKind::Bike, false);
+        rejected(&mut g);
+        g.step_vehicle_action(1.);
+        assert!(!g.bike);
+        g.refresh_shuttle_controls();
+        assert!(g.raid.cart_hint().is_some());
+        assert!(g.shuttle_drive(0.05, true, 0., 0., false));
+        g.refresh_shuttle_controls();
+        assert!(g.raid.cart_hint().is_none());
+        assert!(g.shuttle_drive(0.05, true, 0., 0., false));
+        g.refresh_shuttle_controls();
+        assert!(g.raid.cart_hint().is_some());
+    }
+
+    #[test]
+    fn drive_through_cover_and_outside_parking_grid_then_leave_safely() {
+        let mut g = deployed();
+        let scene = campus::world();
+        let start = pt(0., -149.);
+        g.p = start;
+        g.raid.place_shuttle_photo(start, 0.);
+        assert!(g.shuttle_drive(0.01, true, 1., 0., false));
+        for _ in 0..180 {
+            g.shuttle_drive(1. / 60., false, 1., 0., false);
+        }
+        assert!(g.p.y > -140.);
+        let outside = pt(76., -190.);
+        g.raid.place_shuttle_photo(outside, 0.);
+        g.p = outside;
+        for _ in 0..60 {
+            g.shuttle_drive(1. / 60., false, 1., 0., false);
+        }
+        assert!(g.p.y > outside.y + 1.);
+        let wall = pt(0., -145.);
+        g.raid.place_shuttle_photo(wall, 0.);
+        assert!(g.shuttle_drive(0.01, true, 0., 0., false));
+        g.leave_shuttle(&scene, g.raid.shuttle_boarding());
+        assert!(
+            g.motion
+                .solids
+                .iter()
+                .all(|b| !b.overlaps(g.p, 0.29, g.h, g.h + 1.75))
+        );
+        assert!(g.p.distance(wall) < 5.);
+    }
+
+    #[test]
+    fn parked_bus_returns_from_outside_the_grid_and_collects_beyond_it() {
+        let mut g = deployed();
+        let r = &mut g.raid;
+        let home = r.fleet().unwrap().cars[0].p;
+        r.place_shuttle_photo(pt(78., -190.), 0.);
+        let pile = pt(84., -183.);
+        r.sortie.as_mut().unwrap().drop_pack(pile, false);
+        for _ in 0..600 {
+            r.step_shuttle(0.05);
+            r.collect_sortie();
+        }
+        assert_eq!(r.sortie.as_ref().unwrap().packs, 1);
+        assert!(r.fleet().unwrap().cars[0].p.distance(home) < 1.1);
     }
 
     #[test]
@@ -399,6 +620,67 @@ mod tests {
             .clear();
         g.raid.step_shuttle(0.05);
         assert!(!g.raid.driving_cart());
+    }
+
+    #[test]
+    fn autonomous_run_up_launches_a_ground_runner_without_driver_input() {
+        let mut g = deployed();
+        let r = &mut g.raid;
+        r.mini_frogs.clear();
+        let d = r.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+        let mut next = 1;
+        d.spawn(0., &mut r.mini_frogs, &mut next);
+        let f = &mut r.mini_frogs[0];
+        f.pos = d.fleet.cars[0].p + pt(12., 10.);
+        f.elite = false;
+        f.y = 0.;
+        d.runners[0].troop = Troop::Regular;
+        for _ in 0..150 {
+            r.step_shuttle(0.04);
+            let d = r.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+            d.cart_impacts(0.04, &mut r.mini_frogs, &mut Vec::new());
+            if d.runners[0].airborne_cart() {
+                let hit = d.fleet.cars[0].p;
+                for _ in 0..8 {
+                    r.step_shuttle(0.04);
+                }
+                assert!(r.fleet().unwrap().cars[0].p.distance(hit) > 1.);
+                return;
+            }
+        }
+        panic!("missed idle interception");
+    }
+
+    #[test]
+    fn idle_bus_chases_a_runner_but_yields_to_packs_and_driver() {
+        let mut g = deployed();
+        let r = &mut g.raid;
+        r.mini_frogs.clear();
+        let d = r.sortie.as_mut().unwrap().defense.as_mut().unwrap();
+        let mut next = 1;
+        d.spawn(0., &mut r.mini_frogs, &mut next);
+        let start = d.fleet.cars[0].p;
+        let f = &mut r.mini_frogs[0];
+        f.pos = start + pt(0., 14.);
+        f.elite = false;
+        f.y = 0.;
+        let id = f.id;
+        d.runners[0].troop = Troop::Regular;
+        for _ in 0..15 {
+            r.step_shuttle(0.05);
+        }
+        assert_eq!(r.fleet().unwrap().cars[0].chase, Some(id));
+        assert!(r.fleet().unwrap().cars[0].p.y > start.y + 1.);
+        let pack = start - pt(20., 0.);
+        r.sortie.as_mut().unwrap().drop_pack(pack, false);
+        r.step_shuttle(0.05);
+        let c = &r.fleet().unwrap().cars[0];
+        assert_eq!((c.chase, c.target), (None, Some(pack)));
+        g.p = c.p;
+        assert!(g.shuttle_drive(0.01, true, 0., 0., false));
+        let seat = g.p;
+        g.raid.step_shuttle(0.05);
+        assert_eq!(g.raid.fleet().unwrap().cars[0].p, seat);
     }
 
     #[test]
