@@ -109,14 +109,14 @@ async function test() {
     assert.deepEqual(downloads,[]);
     // A normal title visit must never download library equipment. Enter
     // through the actual menus and corrupt both a chunk and its fallback.
-    const openGuns = async () => {
-      const at = name => page.waitForSelector('#glcanvas[data-menu-page="'+name+'"]');
-      const tap = async (x, y, depot=false) => {
-        const scale = 390 / (depot ? 686 : 720);
-        const left = depot ? (844 - 1058 * scale) / 2 : 844 * .076;
-        await page.touchscreen.tap(left + x * scale,195 + (y - (depot ? 328 : 360)) * scale);
-        await page.waitForTimeout(330);
-      };
+    const at = name => page.waitForSelector('#glcanvas[data-menu-page="'+name+'"]');
+    const tap = async (x, y, depot=false) => {
+      const scale = 390 / (depot ? 686 : 720);
+      const left = depot ? (844 - 1058 * scale) / 2 : 844 * .076;
+      await page.touchscreen.tap(left + x * scale,195 + (y - (depot ? 328 : 360)) * scale);
+      await page.waitForTimeout(330);
+    };
+    const openArmory = async () => {
       await at('title');
       await tap(116,307);
       await at('panel');
@@ -124,11 +124,16 @@ async function test() {
       await tap(138,435);
       await at('library');
       await tap(244,575);
+    };
+    // The first tab now previews equipped guns and awaits the pack before
+    // drawing the depot. A corrupt download must be retried before this step.
+    const selectGuns = async () => {
       await at('depot');
       await tap(390,106,true);
+      await at('depot');
     };
     badField = true;
-    await openGuns();
+    await openArmory();
     const retry = page.locator('#raid-load button');
     await retry.waitFor({state:'visible'});
     assert(downloads.some(f=>f.startsWith('field-0-')) && downloads.includes('field.bin'));
@@ -138,13 +143,15 @@ async function test() {
     await page.waitForFunction(async () => (await (await caches.open('nanhu-assets-v1')).keys())
       .some(k=>k.url.includes('/field.bin/')));
     await page.waitForFunction(()=>document.querySelector('canvas').dataset.menuPage==='depot');
+    await selectGuns();
     await page.waitForTimeout(600);
     assert.deepEqual(errors,[]);
     downloads.length = 0;
     await page.reload();
     await menu();
     await page.waitForTimeout(800);
-    await openGuns();
+    await openArmory();
+    await selectGuns();
     await page.locator('#raid-load').waitFor({state:'hidden'});
     await page.waitForTimeout(600);
     assert.deepEqual(downloads,[]);
