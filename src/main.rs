@@ -325,7 +325,7 @@ struct Game {
     practice_spot: usize,
     garden_stop: usize,
     pursuit: Option<incident::Pursuit>,
-    // A fresh defense or race never needs a pedestrian simulation.
+    // A fresh library sortie or race never needs a pedestrian simulation.
     crowd: std::cell::LazyCell<incident::Crowd>,
     thrown: Option<incident::Throw>,
     attack_yaw: f32,
