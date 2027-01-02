@@ -1160,13 +1160,18 @@ impl Game {
             );
         }
     }
-    // Environmental damage has no attacker and must not spawn combat particles.
-    pub(super) fn lose_health(&mut self, amount: f32) -> f32 {
+    // Share the red edge flash, but leave the zero-HP outcome to each mode.
+    pub(super) fn deduct_health(&mut self, amount: f32) -> f32 {
         let loss = self.health.min(amount);
         self.health -= loss;
         if loss > 0. {
             self.damage_flash = 0.42;
         }
+        loss
+    }
+    // Environmental damage has no attacker and must not spawn combat particles.
+    pub(super) fn lose_health(&mut self, amount: f32) -> f32 {
+        let loss = self.deduct_health(amount);
         if self.health <= 0. && !self.event_active() {
             self.downed = 0.001;
             self.velocity = Vec2::ZERO;
@@ -1774,7 +1779,7 @@ impl Game {
                 }
             }
         }
-        for (i, &p) in POSTS.iter().enumerate() {
+        for i in 0..POSTS.len() {
             if self.mode == PlayMode::Invasion
                 && let Some((pos, yaw, stride)) = self.raid.responder(i)
             {
@@ -1783,6 +1788,7 @@ impl Game {
                 }
                 continue;
             }
+            let p = door(i);
             if self
                 .pursuit
                 .as_ref()
@@ -1791,8 +1797,8 @@ impl Game {
             {
                 person(
                     s,
-                    door(i),
-                    floor(door(i)),
+                    p,
+                    floor(p),
                     PI,
                     (0., 0.),
                     Ride::Ready(Weapon::Stick),

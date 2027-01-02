@@ -3,6 +3,8 @@ use super::super::defense::{Defense, LOOT_WINDOW};
 use super::*;
 use library::{CENTER, NORTH_LANDING_Z, NORTH_STAIR_X, STAIR_END};
 
+mod dots;
+
 const COLORS: [u32; 3] = [0x46d5ff, 0xffa844, 0xca96ff];
 
 fn guide(pos: Vec2, name: &'static str) -> Target {
@@ -89,6 +91,11 @@ fn position(p: Vec2) -> Flank {
 
 fn flank_status(d: &Defense, actors: &[MiniFrog]) -> [Flank; 2] {
     let mut status = [Flank::Clear; 2];
+    // The first wave is a garrison, not a two-lane assault. Its default
+    // runner lane must not turn an occupied reading room into a west alarm.
+    if d.wave == 1 || d.counter {
+        return status;
+    }
     for f in actors.iter().filter(|f| f.hp > 0.) {
         // Both routes merge in the lobby. The assigned lane survives a push
         // back through the door and swap_remove after another frog dies.
@@ -101,15 +108,33 @@ fn flank_status(d: &Defense, actors: &[MiniFrog]) -> [Flank; 2] {
 
 // Fixed north-up overview. Cover both the Boxue arch and the reading room,
 // even when the driver takes a shuttle outside the arena.
+const EXTENT: Vec2 = vec2(160., 338.);
 fn radar_point(p: Vec2) -> Vec2 {
-    vec2((p.x + 80.) / 160., (p.y + 301.) / 338.).clamp(Vec2::ZERO, Vec2::ONE)
+    ((p + vec2(80., 301.)) / EXTENT).clamp(Vec2::ZERO, Vec2::ONE)
+}
+
+fn radar_size(height: f32, touch: bool) -> Vec2 {
+    let mut h = ((height - 320.) * 0.66).clamp(112., 213.);
+    if touch {
+        // The defense toolbar starts at 39% in touch.css. Reserve the
+        // top margin, footer (wave + control), shadow and a gap.
+        h = h.min(height * 0.39 - 84.);
+    }
+    pt((h * 0.82).max(148.), h)
+}
+
+fn radar_heading(forward: Vec2, span: Vec2) -> Vec2 {
+    // Apply the map's non-uniform scale before normalizing. Clamping a
+    // second point near the edge would incorrectly rotate the arrow.
+    (forward * span / EXTENT).normalize_or(Vec2::NEG_Y)
 }
 fn radar(ui: &Hud<'_>, r: &Raid, d: &Defense, forward: Vec2, alive: usize) -> (f32, f32) {
     let l = ui.layout;
     let k = l.k;
-    let h = ((l.h - 320.) * 0.66).clamp(112., 213.);
-    let w = (h * 0.82).max(148.);
-    let pos = |p: Vec2| pt(28., 28.) + radar_point(p) * pt(w - 20., h - 20.);
+    let size = radar_size(l.h, controls::touch_screen());
+    let (w, h) = (size.x, size.y);
+    let span = size - Vec2::splat(20.);
+    let pos = |p: Vec2| pt(28., 28.) + radar_point(p) * span;
     panel(ui, 18., 18., w, h + 53.);
     ui.tile(23., 23., w - 10., h - 10., 4., c(0x152d40));
     let area = |a: Vec2, b: Vec2, color: u32| {
@@ -159,23 +184,10 @@ fn radar(ui: &Hud<'_>, r: &Raid, d: &Defense, forward: Vec2, alive: usize) -> (f
         let p = pos(pt(if lane == 0 { -54. } else { 54. }, -253.));
         ui.center(&format!("{seconds}s"), p.x, p.y + 4., 13., SUN, 36.);
     }
-    for f in r.mini_frogs.iter().filter(|f| f.hp > 0.) {
-        let p = pos(f.pos) * k;
-        let (radius, tone) = match d.troop(f.id) {
-            Troop::Boss => (5., SUN),
-            Troop::Sniper => (3.5, VIOLET),
-            _ => (3., 0xff5867),
-        };
-        draw_circle(p.x, p.y, (radius + 1.) * k, c(INK));
-        draw_circle(p.x, p.y, radius * k, c(tone));
-        if hall::inside(f.pos) || d.troop(f.id) == Troop::Boss {
-            draw_circle_lines(p.x, p.y, (radius + 2.) * k, k, c(PAPER));
-        }
-    }
     let p = pos(r.player) * k;
-    let v = forward.normalize_or(Vec2::NEG_Y) * k;
+    dots::markers(r, d, pos, p, k);
+    let v = radar_heading(forward, span) * k;
     let wing = v.perp() * 5.;
-    draw_circle(p.x, p.y, 7. * k, tint(INK, 0.8));
     draw_triangle(p + v * 9., p - v * 5. + wing, p - v * 5. - wing, c(MINT));
     (w, h)
 }
@@ -494,6 +506,46 @@ pub(super) fn map(r: &Raid, mid: Vec2, k: f32, d: &Defense, loot: &[Loot]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn garrison_markers_never_trigger_stair_alerts_across_all_six_starts() {
+        let scene = crate::campus::world();
+        for relaxed in [false, true] {
+            for drop in 0..crate::invasion::DROP_NAMES.len() {
+                let mut game = Game::default();
+                game.start_guard(drop, relaxed);
+                game.step_insertion(0., &scene, true);
+                let r = &game.raid;
+                let d = r.sortie.as_ref().unwrap().defense.as_ref().unwrap();
+                assert_eq!(d.wave, 1);
+                assert!(
+                    r.mini_frogs
+                        .iter()
+                        .any(|f| f.hp > 0. && hall::inside(f.pos))
+                );
+                assert_eq!(flank_status(d, &r.mini_frogs), [Flank::Clear; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn heading_tracks_projected_targets_and_touch_toolbar_clears_footer() {
+        for height in [400., 492., 600., 670., 860., 1200.] {
+            for touch in [true, false] {
+                let size = radar_size(height, touch);
+                if touch {
+                    assert!(18. + size.y + 53. + 2. < 0.39 * height);
+                }
+                let span = size - Vec2::splat(20.);
+                let origin = pt(0., -120.);
+                for deg in 0..360 {
+                    let f = Vec2::from_angle((deg as f32).to_radians());
+                    let target = (radar_point(origin + f * 40.) - radar_point(origin)) * span;
+                    assert!((radar_heading(f, span) - target.normalize()).length() < 0.00001);
+                }
+            }
+        }
+    }
 
     #[test]
     fn radar_keeps_arch_stairs_and_library_in_order() {

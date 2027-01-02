@@ -507,10 +507,11 @@ impl Game {
     fn event_active(&self) -> bool {
         self.downed > 0. || self.fell() || self.pursuit.as_ref().is_some_and(|p| p.caught > 0.)
     }
-    // Course crossings, the counselor and the garrison belong to their modes.
-    // The daily crowd, staff, courier and moving traffic share this one gate.
+    // A library sortie owns its actors from insertion through the results screen.
+    // defending() covers only one of the two missions in the library menu.
+    // Borrowable bikes, the garrison and shuttles have their own lifetimes.
     fn campus_npcs(&self) -> bool {
-        !self.race.active && !self.raid.defending()
+        !self.race.active && !self.raid.extracting()
     }
 
     fn reset_round(&mut self, trial: bool) {
@@ -755,6 +756,8 @@ impl Game {
         self.begin_vehicle_action(kind, entering);
     }
     fn tick(&mut self, dt: f32, scene: &Scene, input: &controls::Controls) {
+        // Fade once per frame, before racing can return or run multiple physics steps.
+        self.damage_flash = (self.damage_flash - dt).max(0.);
         if self.race.active {
             self.tick_race(dt, scene, input);
             return;
@@ -790,7 +793,6 @@ impl Game {
             self.raid.step_result(dt);
             return;
         }
-        self.damage_flash = (self.damage_flash - dt).max(0.);
         self.combat_fx.step(dt);
         if self.step_ending(dt, crate::controls::command_pressed(KeyCode::Enter)) {
             return;
@@ -1092,6 +1094,14 @@ impl Game {
         let look = ((key(KeyCode::Right) - key(KeyCode::Left) + eq) * dt * 2.2 + mouse.x * 0.00198)
             * sens_scale;
         self.yaw += look;
+        self.chase.step_turn(
+            if first && !self.bike && !self.driving {
+                look
+            } else {
+                0.
+            },
+            dt,
+        );
         let keys = pt(
             key(KeyCode::D) - key(KeyCode::A),
             key(KeyCode::W) - key(KeyCode::S),
@@ -2084,7 +2094,7 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
         diff.length_squared() < 53. * 53.
             && diff.dot((cam.target - cam.position).xz().normalize_or_zero()) > -17.
     };
-    let clearance = if g.eye_view() { 0.16 } else { 1.96 };
+    let clearance = g.actor_clearance_squared();
     g.draw_people(s, cam.position.xz(), |p| {
         in_sight(p) && p.distance_squared(cam.position.xz()) > clearance
     });
@@ -2097,9 +2107,7 @@ fn actors_into(s: &mut Scene, g: &Game, cam: &Camera3D) {
         g.draw_race(s);
     }
     if g.campus_npcs() {
-        life::staff(s, cam);
-    }
-    if g.campus_npcs() && !g.raid.extracting() {
+        life::staff(s, cam, clearance);
         #[cfg(local_guest)]
         if let Some(visitor) = &g.guest {
             visitor.draw(s, cam, g.time);
